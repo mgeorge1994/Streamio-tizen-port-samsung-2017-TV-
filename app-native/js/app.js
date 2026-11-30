@@ -435,15 +435,24 @@ var App = (function () {
     if (!a || !a.authKey) { toast('Sign in first'); return; }
     toast('Syncing account…');
     lastSyncError = '';
-    var addonCount = -1, libCount = -1, finished = false;
+    var addonCount = -1, libCount = -1, finished = false, sessionExpired = false;
+    function noteError(prefix, e) {
+      if (/session expired|session does not exist/i.test(String(e))) {
+        sessionExpired = true;
+        lastSyncError = 'Session expired — sign in again';
+      } else lastSyncError = prefix + ': ' + e;
+    }
     function done() {
       if (finished) return;
       // Wait for both requests before showing the final result.
       if (addonCount < 0 || libCount < 0) return;
       finished = true;
-      var msg = addonCount + ' addons, ' + libCount + ' library items synced';
-      if (lastSyncError) msg += ' (' + lastSyncError + ')';
-      toast(msg);
+      if (sessionExpired) toast('Session expired — sign in again');
+      else {
+        var msg = addonCount + ' addons, ' + libCount + ' library items synced';
+        if (lastSyncError) msg += ' (' + lastSyncError + ')';
+        toast(msg);
+      }
       if (current && (current.name === 'library' || current.name === 'board')) navigate(current.name, {}, true);
     }
     // Run both independently: a failed addon sync must never block the library.
@@ -451,11 +460,13 @@ var App = (function () {
       addonCount = list.length;
       if (list.length) API.saveAddons(list);
       done();
-    }, function (e) { addonCount = 0; lastSyncError = 'addons: ' + e; done(); });
+    }, function (e) { addonCount = 0; noteError('addons', e); done(); });
     API.syncLibrary(a.authKey, function (items) {
       libCount = items.length;
-      done();
-    }, function (e) { libCount = 0; lastSyncError = 'library: ' + e; done(); });
+      // Any watched/progress/library change made while signed out is queued;
+      // push it now and surface a push failure in the same sync toast.
+      API.flushSyncQueue(function (e) { if (e) noteError('library push', e); done(); });
+    }, function (e) { libCount = 0; noteError('library', e); done(); });
   }
   function syncLibrary() { syncAddons(); }
 
@@ -569,6 +580,9 @@ var App = (function () {
   }
   function loadSubtitles(url) {
     subUrl = url || '';
+    subTrackIdx = -1;
+    for (var i = 0; i < subTracks.length; i++)
+      if (subTracks[i] && subTracks[i].url === subUrl) { subTrackIdx = i; break; }
     subCues = []; lastSubtitleHtml = ''; updateSubtitle();
     API.getText(url, function (txt) {
       subCues = parseSubs(txt);
@@ -612,7 +626,7 @@ var App = (function () {
   var playerMenuStack = [], playerMenuFocusStack = [];
   var playerMenuTitle = '', playerMenuRows = null, playerMenuFocus = 0, playerMenuRenderId = 0;
   var playerReturnFocus = null, lastLayerClose = 0;
-  var subCues = [], subTracks = [], subOn = true, subUrl = '';
+  var subCues = [], subTracks = [], subOn = true, subUrl = '', subTrackIdx = -1;
   var subOffset = 0, subSyncKey = '', subAutoSync = true;   // subtitle sync, seconds added to cue times
   var subtitlePlaybackStarted = false;   // cues stay hidden until the picture is really playing
   var saveProgressNow = null;   // set by playUrl; called on exit to store the final position
@@ -644,6 +658,113 @@ var App = (function () {
   // Module-level so the global key handler can log errors even when the player
   // closure is not in scope. playUrl() replaces this with its logger on start.
   var remoteLog = function () {};
+  var LOG_HOST = 'http://192.168.0.136:8877';
+  var homeStateHook = null;   // set by playUrl, cleared by stopPlayer
+  // HA cannot open a socket into a Tizen widget, so the widget polls the
+  // bridge for queued commands. This never touches the UI or CSS.
+  var commandPollTimer = null, commandPollInFlight = false, lastHomeCommandTs = 0;
+  function postHomeStateSafe(state, force) {
+    if (homeStateHook) { try { homeStateHook(state, force); } catch (e) {} }
+  }
+  // One-shot startup state: the bridge keeps the last state across restarts,
+  // so HA would otherwise show "playing" while the app is sitting at Home.
+  function publishIdleState() {
+    try {
+      var x = new XMLHttpRequest();
+      x.open('POST', LOG_HOST + '/state', true);
+      x.setRequestHeader('Content-Type', 'application/json');
+      x.timeout = 1200;
+      var release = function () {
+        x.onload = x.onerror = x.ontimeout = x.onabort = null;
+        x = null;
+      };
+      x.onload = release; x.onerror = release; x.ontimeout = release; x.onabort = release;
+      try {
+        x.send(JSON.stringify({ kind: 'state', app: 'stremio-native', state: 'idle',
+          title: '', stream: '', hash: '', fileIdx: -1, type: '', mediaType: '', mediaId: '',
+          position: 0, duration: 0, bufferedPct: -1 }));
+      } catch (e) { release(); }
+    } catch (e) {}
+  }
+  function homePlayerActive() {
+    var pl = U.qs('#player-layer');
+    return !!player && !!pl && pl.className.indexOf('hidden') === -1;
+  }
+  function runHomeCommand(cmd) {
+    var c = cmd && cmd.cmd ? String(cmd.cmd).toLowerCase() : '';
+    var v = cmd ? cmd.value : null, handled = false;
+    if (!c) return;
+    try {
+      if (c === 'play') {
+        if (homePlayerActive() && player.paused) {
+          var p = player.play();
+          if (p && p.catch) p.catch(function () {});
+          postHomeStateSafe('playing', true);
+        }
+        handled = homePlayerActive();
+      } else if (c === 'pause') {
+        if (homePlayerActive() && !player.paused) {
+          try { player.pause(); } catch (e) {}
+          postHomeStateSafe('paused', true);
+        }
+        handled = homePlayerActive();
+      } else if (c === 'toggle' || c === 'play_pause' || c === 'playpause') {
+        if (homePlayerActive() && playerToggle) { playerToggle(); handled = true; }
+      } else if (c === 'seek' || c === 'position' || c === 'set_position') {
+        var t = Number(v);
+        if (homePlayerActive() && isFinite(t) && player.duration > 0) {
+          if (clearSeekTimer) clearSeekTimer();
+          t = Math.max(0, Math.min(player.duration, t));
+          try { player.currentTime = t; } catch (e) {}
+          if (player.paused) { var sp = player.play(); if (sp && sp.catch) sp.catch(function () {}); }
+          postHomeStateSafe(null, true);
+          handled = true;
+        }
+      } else if (c === 'jump' || c === 'seek_relative') {
+        var s = Number(v);
+        if (homePlayerActive() && isFinite(s) && playerJump) { playerJump(s); handled = true; }
+      } else if (c === 'stop' || c === 'back') {
+        if (homePlayerActive() && playerStop) { playerStop(); handled = true; }
+      } else if (c === 'mute') {
+        if (homePlayerActive() && playerMute) { playerMute(); handled = true; }
+      } else if (c === 'volume') {
+        var d = Number(v);
+        if (homePlayerActive() && isFinite(d) && playerVolume) { playerVolume(d); handled = true; }
+      }
+    } catch (e) {
+      remoteLog('ha-command-error', { cmd: c, value: v, message: String((e && e.message) || e) });
+    }
+    remoteLog('ha-command', { cmd: c, value: v, handled: handled });
+    postHomeStateSafe(null, true);
+  }
+  function pollHomeCommand() {
+    if (commandPollInFlight) return;
+    commandPollInFlight = true;
+    var x = new XMLHttpRequest();
+    var done = function () {
+      commandPollInFlight = false;
+      x.onload = x.onerror = x.ontimeout = x.onabort = null;
+      x = null;
+    };
+    x.onload = function () {
+      var c = null;
+      try { c = JSON.parse(x.responseText); } catch (e) {}
+      done();
+      if (!c || !c.cmd || !c.ts || c.ts === lastHomeCommandTs) return;
+      lastHomeCommandTs = c.ts;
+      runHomeCommand(c);
+    };
+    x.onerror = done; x.ontimeout = done; x.onabort = done;
+    // Cache-buster: old Samsung Chromium otherwise reuses the same GET.
+    x.open('GET', LOG_HOST + '/command?t=' + (new Date()).getTime(), true);
+    x.timeout = 1200;
+    try { x.send(); } catch (e) { done(); }
+  }
+  function startHomeCommandPolling() {
+    if (commandPollTimer) return;
+    pollHomeCommand();
+    commandPollTimer = setInterval(pollHomeCommand, 1000);
+  }
   // All remote keys arrive on document. A native plugin (AVPlay object or the
   // NaCl embed) can silently take native focus; the picture keeps moving but
   // no key event ever reaches us. Pull focus back to a hidden HTML sink.
@@ -776,12 +897,22 @@ var App = (function () {
     var nextId = info.nextId || nav.nextId;
     var nxi = nextEpisodeInfo(meta, nextId);
     var curVid = metaVideo(meta, info.videoId);
+    var isSeries = (info.mediaType || (meta && meta.type)) === 'series';
+    // Original behaviour: the OSD description above the seekbar is the video
+    // overview (episode for series, movie synopsis otherwise).
     var description = info.description || '';
     if (!description && curVid) description = curVid.overview || curVid.description || '';
     if (!description && meta) description = meta.description || meta.overview || '';
+    // Short episode label for the pause screen, under the title logo.
+    var episodeLabel = '';
+    if (isSeries && curVid) {
+      var epTitle = curVid.title || curVid.name || '';
+      episodeLabel = 'S' + (Number(curVid.season) || 0) + ' E' + (Number(curVid.episode) || 0) +
+        (epTitle ? ' \u2022 ' + epTitle : '');
+    }
     playUrl(url, info.title || parsed.title || s.name, {
       poster: meta && meta.poster, type: 'stream', subtitles: s.subtitles,
-      description: description,
+      description: description, episodeLabel: episodeLabel, isSeries: isSeries,
       quality: info.quality || parsed.quality, seeders: info.seeders,
       infoHash: hash, fileIdx: fidx,
       // Kept so an AVPlay recovery can restart the local engine with the same
@@ -839,22 +970,25 @@ var App = (function () {
     return seen.length;
   }
   // First-load only: the logo fills from left to right as the torrent buffers.
-  // Stats from the LAN bridge sit below it; no title, status text or bar.
+  // Bridge stats sit below it only when Settings > Show loading stats is On.
   function torrentLoaderHtml(opts) {
     var bg = opts.logo ? " style=\"background-image:url('" + U.attr(opts.logo) + "')\"" : '';
     var seeds = (opts.seeders === null || opts.seeders === undefined) ? '\u2014' : U.esc(opts.seeders);
-    return '<div class="tl-curtain" id="tl-curtain"></div>' +
-      '<div class="torrent-loader" id="torrent-loader">' +
-      '<div class="tl-logo" id="tl-logo"' + (opts.logo ? '' : ' style="display:none"') + '>' +
-      '<div class="tl-logo-base" id="tl-logo-base"' + bg + '></div>' +
-      '<div class="tl-logo-mask" id="tl-logo-mask"><div class="tl-logo-color" id="tl-logo-color"' + bg + '></div></div>' +
-      '</div>' +
+    var showStats = U.get('showLoadStats', false) === true;
+    var statsHtml = showStats ?
       '<div class="tl-stats">' +
       '<div class="tl-stat"><span>Seeders</span><b class="purple" id="tl-seeders">' + seeds + '</b></div>' +
       '<div class="tl-stat"><span>Download speed</span><b id="tl-speed">0 KB/s</b></div>' +
       '<div class="tl-stat"><span>Downloaded</span><b id="tl-down">0 KB</b></div>' +
       '<div class="tl-stat"><span>Peers</span><b id="tl-peers">0</b></div>' +
+      '</div>' : '';
+    return '<div class="tl-curtain" id="tl-curtain"></div>' +
+      '<div class="torrent-loader' + (showStats ? '' : ' no-stats') + '" id="torrent-loader">' +
+      '<div class="tl-logo" id="tl-logo"' + (opts.logo ? '' : ' style="display:none"') + '>' +
+      '<div class="tl-logo-base" id="tl-logo-base"' + bg + '></div>' +
+      '<div class="tl-logo-mask" id="tl-logo-mask"><div class="tl-logo-color" id="tl-logo-color"' + bg + '></div></div>' +
       '</div>' +
+      statsHtml +
       '<div class="tl-diag" id="tl-diag">engine: waiting</div>' +
       '</div>';
   }
@@ -927,21 +1061,35 @@ var App = (function () {
     if (!osdSub) osdSub = U.esc(opts.type || '');
     var layer = U.qs('#player-layer');
     layer.className = 'layer'; clearLayer(layer);
+    // Episode-only controls and the up-next prompt are series-only. Movies get
+    // a clean control row: Play/Pause, Subtitles, Audio and the seek bar.
+    var episodeBtns = opts.isSeries ?
+      '<span class="pbtn" data-focus="1" data-icon="chevrons_back" id="prev-ep"><i style="background-image:' + U.icon('chevrons_back') + '"></i></span>' +
+      '<span class="pbtn" data-focus="1" data-icon="episodes_numbered" id="episodes"><i style="background-image:' + U.icon('episodes_numbered') + '"></i></span>' +
+      '<span class="pbtn" data-focus="1" data-icon="chevrons_forward" id="next-ep-btn"><i style="background-image:' + U.icon('chevrons_forward') + '"></i></span>' : '';
+    var nextEpCard = opts.isSeries ?
+      '<div class="next-episode" id="next-ep">' +
+      '<div class="ne-card">' +
+      '<div class="ne-info"><div class="ne-kicker" id="next-ep-kicker">UP NEXT</div>' +
+      '<div class="ne-title" id="next-ep-title">' + U.esc(opts.nextTitle || 'Next episode') + '</div>' +
+      '<div class="ne-progress" id="next-ep-progress"></div></div>' +
+      '<div class="ne-action" id="next-ep-action" data-focus="1">Next Episode</div>' +
+      '</div></div>' : '';
     layer.innerHTML = '<div id="video-wrap" style="position:absolute;left:0;top:0;width:1920px;height:1080px;background:#000">' +
       '<video id="video" style="width:1920px;height:1080px;object-fit:contain"' + (opts.infoHash ? '' : (' src="' + U.attr(url) + '" autoplay')) + '></video></div>' +
       (opts.infoHash ? torrentLoaderHtml(opts) : '') +
       '<div class="pause-underlay" id="pause-underlay"></div>' +
       '<div class="paused-logo" id="paused-logo"' + (opts.logo ? " style=\"background-image:url('" + U.attr(opts.logo) + "')\"" : '') + '></div>' +
+      '<div class="paused-desc" id="paused-desc"></div>' +
       '<div class="loading" id="load"></div><div class="load-pct" id="load-pct"></div>' +
       '<div class="player-osd" id="osd">' +
       '<div class="osd-clock" id="osd-clock"></div>' +
-      '<div class="osd-top"><div class="osd-title">' + U.esc(title || 'Playing') + '</div><div class="osd-sub">' + osdSub + '</div>' +
+      '<div class="osd-top"><div class="osd-sub">' + osdSub + '</div>' +
       '<div class="osd-desc">' + U.esc(opts.description || '') + '</div></div>' +
       '<div class="osd-bottom"><div class="seekbar" id="seek" data-focus="1"><div class="buffered" id="buffered"></div><div class="fill" id="fill"></div><div class="knob" id="knob"></div></div>' +
       '<div class="player-controls">' +
       '<span class="pbtn playpause" data-focus="1" data-icon="pause" id="pp"><i style="background-image:' + U.icon('pause') + '"></i></span>' +
-      '<span class="pbtn" data-focus="1" data-icon="chevrons_back" id="prev-ep"><i style="background-image:' + U.icon('chevrons_back') + '"></i></span>' +
-      '<span class="pbtn" data-focus="1" data-icon="chevrons_forward" id="next-ep-btn"><i style="background-image:' + U.icon('chevrons_forward') + '"></i></span>' +
+      episodeBtns +
       '<span class="pbtn" data-focus="1" data-icon="subtitles" id="subtitles"><i style="background-image:' + U.icon('subtitles') + '"></i></span>' +
       '<span class="pbtn" data-focus="1" data-icon="audio_tracks" id="audio"><i style="background-image:' + U.icon('audio_tracks') + '"></i></span>' +
       '<span class="time" id="time">0:00 / 0:00</span>' +
@@ -949,25 +1097,28 @@ var App = (function () {
       '<div id="remote-focus" tabindex="-1" style="position:absolute;left:-100px;top:-100px;width:1px;height:1px;outline:none"></div>' +
       '<div class="subtitle" id="subtitle"></div>' +
       '<div class="player-menu" id="pmenu"></div>' +
-      '<div class="next-episode" id="next-ep">' +
-      '<div class="ne-card">' +
-      '<div class="ne-info"><div class="ne-kicker" id="next-ep-kicker">UP NEXT</div>' +
-      '<div class="ne-title" id="next-ep-title">' + U.esc(opts.nextTitle || 'Next episode') + '</div>' +
-      '<div class="ne-progress" id="next-ep-progress"></div></div>' +
-      '<div class="ne-action" id="next-ep-action" data-focus="1">Next Episode</div>' +
-      '</div></div>';
+      nextEpCard;
     startPlayerClock();
     Focus.setRoot(layer);
     // Pause-only treatment: a 20% black scrim, then the exact API title logo
     // from the loader at 100 px top/left. Both disappear on play/stop.
     var pausedLogo = U.qs('#paused-logo', layer);
+    var pausedDesc = U.qs('#paused-desc', layer);
     var pauseUnderlay = U.qs('#pause-underlay', layer);
+    // Series-only label under the logo: "S1 E10 • Asylum". Movies leave this
+    // empty so nothing appears where the episode name would be. The overview
+    // stays in its original OSD position above the seek bar for both types.
+    if (pausedDesc) pausedDesc.innerHTML = U.esc(opts.episodeLabel || '');
     function hidePauseArt(instant) {
       // Controls disappear immediately; match them exactly when the pause art
       // goes away on resume instead of fading out on its own timer.
       if (pausedLogo) {
         if (instant) pausedLogo.style.transition = 'none';
         pausedLogo.className = 'paused-logo';
+      }
+      if (pausedDesc) {
+        if (instant) pausedDesc.style.transition = 'none';
+        pausedDesc.className = 'paused-desc';
       }
       if (pauseUnderlay) pauseUnderlay.className = 'pause-underlay';
     }
@@ -976,6 +1127,10 @@ var App = (function () {
       if (pausedLogo) pausedLogo.style.transition = '';
       if (pauseUnderlay) pauseUnderlay.className = 'pause-underlay show';
       if (pausedLogo) pausedLogo.className = 'paused-logo show';
+      if (pausedDesc) {
+        pausedDesc.style.transition = '';
+        pausedDesc.className = 'paused-desc show';
+      }
     }
     clearPausedLogo = hidePauseArt;
     hidePauseArtWithControls = function () {
@@ -1004,12 +1159,12 @@ var App = (function () {
         });
       }
     }
-    subCues = []; subOn = true; subUrl = ''; lastSubtitleHtml = ''; lastTimeText = '';
+    subCues = []; subOn = true; subUrl = ''; subTrackIdx = -1; lastSubtitleHtml = ''; lastTimeText = '';
     subTracks = opts.subtitles || [];
     loadSavedSubOffset(opts.videoId || opts.mediaId || (title ? 'title:' + title : ''));
     applySubtitleSettings();
-    // Episode buttons stay in the control bar where the skip chevrons were.
-    // For a movie they are dimmed and explain why when pressed.
+    // Episode buttons exist only for series. Movies never render them, so the
+    // control row keeps just Play, Subtitles and Audio.
     if (!opts.prevId) {
       var pbtn = U.qs('#prev-ep', layer); if (pbtn) pbtn.setAttribute('data-disabled', '1');
     }
@@ -1124,6 +1279,7 @@ var App = (function () {
       // Resume immediately at the released position: the old 1 s delay made
       // the picture look frozen after a long scrub.
       if (wasPlayingBeforeScrub && player.paused) { try { player.play(); } catch (e) {} }
+      postHomeState(null, true);
       remoteLog('seek', { target: seekTarget, duration: player.duration, at: player.currentTime,
         backward: backward, reopened: false });
       showOsd();
@@ -1191,6 +1347,7 @@ var App = (function () {
         try { player.pause(); } catch (e) {}
         setPpIcon('play'); showPauseArt();
       }
+      postHomeState(wasPaused ? 'playing' : 'paused', true);
       remoteLog('toggle', { from: wasPaused ? 'paused' : 'playing', av: !!usingAvPlay,
         pausedMs: wasPaused ? pausedMs : 0 });
       showOsd();
@@ -1213,6 +1370,7 @@ var App = (function () {
       try { player.currentTime = t; } catch (e) {}
       if (player.paused) { try { player.play(); } catch (e) {} }
       setPpIcon('pause');
+      postHomeState(null, true);
       remoteLog('jump', { sec: sec, target: t, paused: player.paused,
         backward: backward, reopened: false });
       showOsd();
@@ -1377,7 +1535,7 @@ var App = (function () {
         var payload = { kind: kind, ts: now, hash: opts.infoHash || '' };
         for (var k in extra) if (extra.hasOwnProperty(k)) payload[k] = extra[k];
         var x = new XMLHttpRequest();
-        x.open('POST', 'http://192.168.0.136:8877/log', true);
+        x.open('POST', LOG_HOST + '/log', true);
         x.setRequestHeader('Content-Type', 'application/json');
         // The dev PC may be offline. Never let failed log posts pile up: an
         // async XHR with no timeout can hang forever and starve the UI thread.
@@ -1391,6 +1549,56 @@ var App = (function () {
       } catch (e) {}
     }
     remoteLog = playLog;
+    // Publish playback state to the local bridge so Home Assistant can poll
+    // http://192.168.0.136:8877/state. This is not a TV/OS API: a signed web
+    // widget cannot appear as a system media_player on Tizen 3.0.
+    var homeStateOverride = '', lastHomeStateAt = 0, lastHomeStateValue = '';
+    function currentHomeState() {
+      if (homeStateOverride) return homeStateOverride;
+      if (!player || layer.className.indexOf('hidden') !== -1) return 'idle';
+      if (player.paused) return 'paused';
+      if (load && load.className.indexOf('show') !== -1)
+        return videoStarted ? 'buffering' : 'loading';
+      return 'playing';
+    }
+    function postHomeState(explicit, force) {
+      try {
+        if (explicit) {
+          homeStateOverride = (explicit === 'playing' || explicit === 'paused') ? '' : explicit;
+        }
+        var state = explicit || currentHomeState();
+        var now = Date.now();
+        if (!force && now - lastHomeStateAt < 1000) return;
+        if (!force && state === lastHomeStateValue) return;
+        lastHomeStateAt = now;
+        lastHomeStateValue = state;
+        var r = function (v) { return Math.round((Number(v) || 0) * 10) / 10; };
+        var payload = {
+          kind: 'state', app: 'stremio-native', state: state,
+          title: title || opts.title || (playerData && playerData.name) || '',
+          stream: (lastStats && lastStats.streamName) || opts.fileName || '',
+          hash: opts.infoHash || '',
+          fileIdx: (typeof opts.fileIdx === 'number') ? opts.fileIdx : -1,
+          type: opts.infoHash ? 'torrent' : 'direct',
+          mediaType: opts.mediaType || '', mediaId: opts.mediaId || opts.videoId || '',
+          position: player ? r(player.currentTime) : 0,
+          duration: player ? r(player.duration) : 0,
+          bufferedPct: lastStats && lastStats.bufPct != null ? lastStats.bufPct : -1
+        };
+        var x = new XMLHttpRequest();
+        x.open('POST', LOG_HOST + '/state', true);
+        x.setRequestHeader('Content-Type', 'application/json');
+        x.timeout = 1200;
+        var release = function () {
+          x.onload = x.onerror = x.ontimeout = x.onabort = null;
+          x = null;
+        };
+        x.onload = release; x.onerror = release; x.ontimeout = release; x.onabort = release;
+        try { x.send(JSON.stringify(payload)); } catch (e) { release(); }
+      } catch (e) {}
+    }
+    homeStateHook = postHomeState;
+    postHomeState('loading', true);
     // Value-guarded DOM writes: the old TV's style/layout engine fell behind
     // when hidden diagnostic nodes were rewritten several times a second.
     function setHtml(el, s) { if (el && el.innerHTML !== s) el.innerHTML = s; }
@@ -1541,6 +1749,7 @@ var App = (function () {
         }, 400);
       }
       playing = true;
+      postHomeState('playing', true);
       // The fast 250 ms poll is only needed while the logo loads. Once the
       // picture is up, 1 s is enough for the speed readout and avoids spawning
       // hundreds of engine HTTP threads per minute.
@@ -1553,6 +1762,7 @@ var App = (function () {
       // The picture ran dry after playback started: bring back the circular
       // loader with the buffer percentage inside it.
       showBufferLoad();
+      postHomeState(videoStarted ? 'buffering' : 'loading', true);
     });
     player.addEventListener('pause', function () {
       pausedAt = Date.now();
@@ -1563,6 +1773,7 @@ var App = (function () {
       showPauseArt();
       updateSubtitle();   // pause art replaces the subtitle line immediately
       showOsd();   // controls stay on screen for as long as the video is paused
+      postHomeState('paused', true);
     });
     // Skipping forward jumps to a position the player has not fetched yet.
     // Show the spinner and keep it up until data at the new spot is ready.
@@ -1628,6 +1839,7 @@ var App = (function () {
         usingAvPlay: usingAvPlay, preferAv: !!opts.preferAv,
         diag: window.AvPlayer && AvPlayer.diag ? AvPlayer.diag() : null,
         ready: lastStats && lastStats.ready, streamLen: lastStats && lastStats.streamLen }, true);
+      postHomeState('error', true);
       // The browser <video> could not decode this file: hand the same on-TV
       // URL to Samsung's native AVPlay pipeline (MKV, HEVC, AC3, ...).
       if (player === htmlVideo && switchToAvPlay()) return;
@@ -1667,6 +1879,7 @@ var App = (function () {
       var watchedId = opts.videoId || opts.id;
       if (watchedId) API.markWatched(watchedId, true);
       remoteLog('ended', { id: opts.id, videoId: opts.videoId, nextId: opts.nextId });
+      postHomeState('ended', true);
       if (opts.nextId && !nextAutoFired && !nextAutoCancelled) updateNextCountdown(0);
     });
     player.addEventListener('timeupdate', function () {
@@ -1719,6 +1932,7 @@ var App = (function () {
       // If the resume seek can't happen (unknown duration), stop waiting after 30 s.
       if (!resumeDone && player.currentTime > 30) resumeDone = true;
       if (!scrubbing && resumeDone && Math.abs(player.currentTime - lastSavedPos) >= 10) saveProgress();
+      postHomeState(null, false);   // throttled position updates for HA, max 1/s
     });
     var resumeDone = !(opts.resumePos > 0), lastSavedPos = -100, libAdded = false, markedDone = false, nextShownLogged = false;
     function saveProgress() {
@@ -1866,12 +2080,38 @@ var App = (function () {
       ];
       playerMenu('Captions', rows, replace);
     }
+    function subtitleTrackLabel(t) {
+      if (!t) return '';
+      var lang = t.langName || API.subLangName(t.lang) || 'Subtitles';
+      var name = t.label || t.name || '';
+      return lang + (name ? ' \u2022 ' + name : '');
+    }
+    function openSubtitleFileMenu() {
+      var rows = [];
+      if (!subTracks.length) {
+        rows.push({ label: 'No subtitle files found', fn: function () { toast('No subtitle files found'); } });
+      } else {
+        for (var i = 0; i < subTracks.length; i++) {
+          (function (t, idx) {
+            rows.push({ label: subtitleTrackLabel(t), current: idx === subTrackIdx, fn: function () {
+              subOn = true;
+              loadSubtitles(t.url);
+              toast('Subtitle: ' + subtitleTrackLabel(t));
+              openSubtitleMenu(true, true);   // back to the parent menu
+            } });
+          })(subTracks[i], i);
+        }
+      }
+      playerMenu('Subtitle file', rows);
+    }
     function openSubtitleMenu(replace, pop) {
       if (pop && playerMenuStack.length) playerMenuStack.pop();
       var langName = API.subLangName(opts.subLang || U.get('subLang', 'en'));
+      var curName = subTrackIdx >= 0 ? subtitleTrackLabel(subTracks[subTrackIdx]) : langName;
       var rows = [
         { label: subOn ? 'Turn subtitles off' : 'Turn subtitles on',
           fn: function () { subOn = !subOn; updateSubtitle(); toast(subOn ? 'Subtitles on' : 'Subtitles off'); openSubtitleMenu(true); } },
+        { label: 'Subtitle file: ' + curName, sub: true, fn: openSubtitleFileMenu },
         { label: 'Language: ' + langName, sub: true, fn: openCaptionLangMenu },
         { label: 'Sync', sub: true, fn: openSubtitleSyncMenu },
         { label: 'Captions', sub: true, fn: openCaptionsMenu }
@@ -1900,6 +2140,17 @@ var App = (function () {
       next: { stream: null, resolving: false, waiters: [] },
       prev: { stream: null, resolving: false, waiters: [] }
     };
+    // Same-source first, then bingeGroup, then any playable source. Shared by
+    // the prev/next buttons and the full episode list so every jump behaves
+    // identically to Android's binge navigation.
+    function pickEpisodeStream(list, id) {
+      list = list || [];
+      var cur = currentStream || {}, bg = cur.behaviorHints && cur.behaviorHints.bingeGroup, pick = null, i;
+      for (i = 0; i < list.length && !pick; i++) if (opts.infoHash && API.infoHash(list[i]) === opts.infoHash) pick = list[i];
+      for (i = 0; i < list.length && !pick && bg; i++) if (list[i].behaviorHints && list[i].behaviorHints.bingeGroup === bg) pick = list[i];
+      for (i = 0; i < list.length && !pick; i++) if (API.streamUrl(list[i])) pick = list[i];
+      return pick;
+    }
     function resolveEpisode(dir, cb) {
       var st = epStreams[dir], id = dir === 'next' ? opts.nextId : opts.prevId;
       if (!id) { if (cb) cb(null); return; }
@@ -1908,14 +2159,10 @@ var App = (function () {
       if (st.resolving) return;
       st.resolving = true;
       API.getStreams('series', id, function (list) {
-        list = list || [];
-        var cur = currentStream || {}, bg = cur.behaviorHints && cur.behaviorHints.bingeGroup, pick = null, i;
-        for (i = 0; i < list.length && !pick; i++) if (opts.infoHash && API.infoHash(list[i]) === opts.infoHash) pick = list[i];
-        for (i = 0; i < list.length && !pick && bg; i++) if (list[i].behaviorHints && list[i].behaviorHints.bingeGroup === bg) pick = list[i];
-        for (i = 0; i < list.length && !pick; i++) if (API.streamUrl(list[i])) pick = list[i];
+        var pick = pickEpisodeStream(list, id);
         st.stream = pick;
         var w = st.waiters; st.waiters = [];
-        for (i = 0; i < w.length; i++) w[i](pick);
+        for (var i = 0; i < w.length; i++) w[i](pick);
       });
     }
     var preloadAsked = false;
@@ -1952,10 +2199,63 @@ var App = (function () {
     }
     function playNextNow() { playAdjacentNow('next', opts.nextId, 'No next episode'); }
     function playPrevNow() { playAdjacentNow('prev', opts.prevId, 'No previous episode'); }
-    U.qs('#prev-ep', layer).onclick = playPrevNow;
-    U.qs('#next-ep-btn', layer).onclick = playNextNow;
-    U.qs('#next-ep', layer).onclick = playNextNow;
-    U.qs('#next-ep-action', layer).onclick = playNextNow;
+    // Library button between prev/next: the full series, all seasons, in the
+    // same "S2 E12 • Episode title" format with the episode still.
+    function openEpisodeListMenu() {
+      var meta = playerData || {}, vids = (meta.videos || []).slice(0);
+      if (!vids.length) { toast('No episode list available'); return; }
+      vids.sort(function (a, b) {
+        var sa = Number(a.season) || 0, sb = Number(b.season) || 0;
+        if (sa !== sb) return sa - sb;
+        return (Number(a.episode) || 0) - (Number(b.episode) || 0);
+      });
+      var rows = [], focusIdx = 0;
+      for (var i = 0; i < vids.length; i++) {
+        (function (v, idx) {
+          var se = Number(v.season) || 0, ep = Number(v.episode) || 0;
+          var nm = v.title || v.name || '';
+          if (v.id === opts.videoId) focusIdx = idx;
+          rows.push({
+            label: 'S' + se + ' E' + ep + (nm ? ' \u2022 ' + nm : ''),
+            thumb: v.thumbnail || v.poster || '',
+            current: v.id === opts.videoId,
+            fn: function () { playEpisodeById(v.id); }
+          });
+        })(vids[i], i);
+      }
+      playerMenu('Episodes', rows, false, false, focusIdx);
+    }
+    function playEpisodeById(id) {
+      if (!id || id === opts.videoId) { closePlayerMenu(); return; }
+      API.getStreams('series', id, function (list) {
+        var s = pickEpisodeStream(list, id);
+        if (!s) { closePlayerMenu(); gotoEpisode(id, 'list'); return; }
+        var meta = playerData || {}, v = null, vs = meta.videos || [];
+        for (var i = 0; i < vs.length; i++) if (vs[i].id === id) v = vs[i];
+        var title = Views.displayTitle ? Views.displayTitle(meta, id) :
+          ((meta.name || '') + (v ? ' \u2014 S' + v.season + ' E' + v.episode : ''));
+        var sameTorrent = !!opts.infoHash && API.infoHash(s) === opts.infoHash;
+        var watchedId = opts.videoId || opts.id;
+        if (watchedId) API.markWatched(watchedId, true);
+        if (saveProgressNow) { try { saveProgressNow(); } catch (e) {} }
+        hideLoadSpinner();
+        nextAutoFired = true;
+        closePlayerMenu();
+        remoteLog('episodenav', { dir: 'list', id: id, sameTorrent: sameTorrent });
+        stopPlayer(sameTorrent);
+        playStream(s, meta, { title: title, videoId: id, progressId: opts.id, mediaType: 'series' });
+      });
+    }
+    var episodesBtn = U.qs('#episodes', layer);
+    var prevBtn = U.qs('#prev-ep', layer);
+    var nextBtn = U.qs('#next-ep-btn', layer);
+    if (episodesBtn) episodesBtn.onclick = openEpisodeListMenu;
+    if (prevBtn) prevBtn.onclick = playPrevNow;
+    if (nextBtn) nextBtn.onclick = playNextNow;
+    var nextEp = U.qs('#next-ep', layer);
+    var nextEpAction = U.qs('#next-ep-action', layer);
+    if (nextEp) nextEp.onclick = playNextNow;
+    if (nextEpAction) nextEpAction.onclick = playNextNow;
     seekEl.onclick = function (ev) {
       Focus.set(seekEl);
       var d = player.duration;
@@ -1974,7 +2274,11 @@ var App = (function () {
     //   UP      -> from a button: seek bar; from seek bar: Next Episode or close
     //   DOWN    -> control row (Play/Pause from the seek bar)
     //   OK      -> activate the focused control
-    var btnOrder = ['pp', 'prev-ep', 'next-ep-btn', 'subtitles'];
+    // Series: prev / episode library / next sit between Play and Subtitles.
+    // Movies: no episode controls exist in the row at all.
+    var btnOrder = ['pp'];
+    if (opts.isSeries) btnOrder.push('prev-ep', 'episodes', 'next-ep-btn');
+    btnOrder.push('subtitles');
     if (showAudioBtn) btnOrder.push('audio');
     var ctrlOrder = ['seek'].concat(btnOrder).concat(['next-ep-action']);
     // Up from a control button parks on the seek bar; Down returns to the
@@ -2155,7 +2459,14 @@ var App = (function () {
       playerMenu(playerMenuTitle, playerMenuRows, true);
   }
   function buildMenuPanel(pm, title, rows, level, total, focusIdx, parentTitle, isCurrent) {
-    var panel = U.el('div', 'pm-panel level-' + level + (isCurrent ? ' current' : ''));
+    // Episode rows carry stills. Give that drawer its own wider layout without
+    // touching subtitle/audio/speed menus, which have no thumbnails.
+    var withThumbs = false;
+    for (var t = 0; t < rows.length; t++) {
+      if (rows[t] && rows[t].thumb) { withThumbs = true; break; }
+    }
+    var panel = U.el('div', 'pm-panel level-' + level +
+      (withThumbs ? ' with-thumbs' : '') + (isCurrent ? ' current' : ''));
     // Every drawer is opaque and fills the full screen height; only the
     // horizontal step changes as submenus stack to the left.
     panel.style.right = (level * 406) + 'px';
@@ -2173,9 +2484,16 @@ var App = (function () {
         if (r.current) cls += ' current';
         if (isCurrent && idx === focusIdx) cls += ' focused';
         else if (!isCurrent && idx === focusIdx) cls += ' path';
+        var thumb = r.thumb
+          ? '<span class="pm-thumb">' + U.img(r.thumb, 'pm-thumb-img') + '</span>'
+          : '';
+        var label = withThumbs
+          ? '<span class="pm-label-wrap"><span class="pm-label">' + U.esc(r.label) + '</span></span>'
+          : '<span class="pm-label">' + U.esc(r.label) + '</span>';
         var e = U.el('div', cls,
+          thumb +
           '<span class="pm-chev">' + (r.sub ? '\u2039' : '') + '</span>' +
-          '<span class="pm-label">' + U.esc(r.label) + '</span>');
+          label);
         if (isCurrent) {
           e.setAttribute('data-focus', '1');
           e.onclick = function () { activateMenuRow(r, idx); };
@@ -2234,7 +2552,7 @@ var App = (function () {
   }
   // `replace` redraws the current level without pushing a Back step; `pop`
   // returns from a leaf submenu to the row that opened it.
-  function playerMenu(title, rows, replace, pop) {
+  function playerMenu(title, rows, replace, pop, focusIdx) {
     var pm = U.qs('#pmenu');
     var wasOpen = !!(pm && pm.className.indexOf('open') !== -1);
     if (!wasOpen) {
@@ -2242,7 +2560,8 @@ var App = (function () {
       var f = Focus.get();
       if (f && f.parentNode !== pm && String(f.className || '').indexOf('pm-row') === -1)
         playerMenuReturnFocus = f;
-      playerMenuFocus = 0;
+      playerMenuFocus = (typeof focusIdx === 'number' && focusIdx >= 0 && focusIdx < (rows || []).length)
+        ? focusIdx : 0;
     } else if (pop) {
       if (playerMenuStack.length) {
         var prev = playerMenuStack.pop();
@@ -2337,6 +2656,7 @@ var App = (function () {
     // Exiting the player cancels the Up-next auto-play; it only happens while
     // the user is still watching this episode.
     if (cancelNextAutoplay) { try { cancelNextAutoplay(); } catch (e) {} cancelNextAutoplay = null; }
+    if (homeStateHook) { try { homeStateHook('idle', true); } catch (e) {} homeStateHook = null; }
     nextEpisodeHooks = null;
     // Store the final position before tearing down (Continue Watching).
     if (saveProgressNow) { try { saveProgressNow(); } catch (e) {} saveProgressNow = null; }
@@ -2439,17 +2759,25 @@ var App = (function () {
     if (!focusReclaimTimer) focusReclaimTimer = setInterval(function () {
       reclaimRemoteFocus(false);
     }, 2000);
+    // Start the Home Assistant command poller once the DOM/app is ready.
+    publishIdleState();
+    startHomeCommandPolling();
     setTimeout(function () {
       U.qs('#splash').style.display = 'none';
       U.qs('#app').style.display = 'block';
       // Show the Home screen immediately; its skeleton stays up until the
       // account data and the first shelves are all ready.
       var au = API.auth();
+      // Push anything left over locally from before cloud sync existed.
+      if (API.backfillSyncQueue) API.backfillSyncQueue();
       if (au && au.authKey) {
         holdHomeLoading();
         var ready = 0;
         function oneReady() { if (++ready >= 2) markHomeDataReady(); }
-        API.syncLibrary(au.authKey, oneReady, oneReady);
+        API.syncLibrary(au.authKey, oneReady, function (e) {
+          if (/session expired/i.test(String(e))) toast('Session expired — sign in again');
+          oneReady();
+        });
         API.userAddons(au.authKey, function (list) {
           if (list.length) API.saveAddons(list);
           oneReady();

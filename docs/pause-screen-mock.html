@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Stremio Native — realistic pause screen mock (Supernatural S1E10)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; background:#0b0b0e; color:#fff; font-family:Arial,Helvetica,sans-serif; }
+  .wrap { width:1280px; margin:24px auto 60px; }
+  .hint { font-size:14px; color:#8e8a9a; line-height:1.6; margin:0 0 16px; }
+  .hint b { color:#b9a9ff; }
+
+  /* 1920x1080 design, scaled to 1280x720 — every value below is the real CSS */
+  .viewport { position:relative; width:1280px; height:720px; overflow:hidden;
+              background:#000; border:1px solid #2a2a30; }
+  .stage { position:absolute; left:0; top:0; width:1920px; height:1080px;
+           transform:scale(0.6666667); transform-origin:0 0; }
+
+  /* frozen video frame */
+  .frame { position:absolute; inset:0; background:#000 url('mock-assets/s1e10-asylum.jpg') center/cover no-repeat;
+           -webkit-filter:brightness(.62) saturate(.85); filter:brightness(.62) saturate(.85); }
+
+  /* .pause-underlay */
+  .pause-underlay { position:absolute; left:0; top:0; width:1920px; height:1080px;
+    background:rgba(0,0,0,.2); z-index:1; }
+  .pause-underlay:before { content:''; position:absolute; left:0; top:0; width:1920px; height:1080px;
+    background:linear-gradient(to right,rgba(0,0,0,.85) 0%,rgba(0,0,0,0) 100%);
+    -webkit-mask-image:linear-gradient(to bottom,#000 0%,rgba(0,0,0,0) 100%);
+    mask-image:linear-gradient(to bottom,#000 0%,rgba(0,0,0,0) 100%); }
+
+  /* .paused-logo — exact API logo, left:100 top:100, 1014x264 */
+  .paused-logo { position:absolute; left:100px; top:180px; width:1115px; height:290px;
+    background:url('mock-assets/supernatural-logo.png') left center/contain no-repeat; z-index:2; }
+  /* .paused-desc — lighter, smaller, gray, directly under the logo */
+  .paused-desc { position:absolute; left:180px; top:412px; max-width:934px; z-index:2;
+    font-size:30px; line-height:1.3; font-weight:400; color:rgba(255,255,255,.62);
+    text-shadow:0 2px 8px rgba(0,0,0,.9); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  /* .osd-clock */
+  .osd-clock { position:absolute; right:100px; top:100px; z-index:3; font-size:40px; line-height:1;
+    font-weight:600; letter-spacing:2px; color:rgba(255,255,255,.68); text-shadow:0 2px 10px rgba(0,0,0,.75); }
+
+  /* .player-osd::before bottom scrim */
+  .osd-scrim { position:absolute; left:0; bottom:0; width:1920px; height:430px; z-index:2; pointer-events:none;
+    background:linear-gradient(to top,rgba(0,0,0,.94) 0%,rgba(0,0,0,.72) 42%,rgba(0,0,0,0) 100%); }
+
+  /* .osd-top — title removed, quality/seeders/speed + description */
+  .osd-top { position:absolute; left:100px; right:100px; bottom:226px; z-index:3; }
+  .osd-sub { font-size:24px; line-height:1.2; color:rgba(255,255,255,.66); margin-top:8px; }
+  .osd-sub b { color:#2ECC71; font-weight:600; }
+  .osd-desc { font-size:24px; line-height:1.35; color:rgba(255,255,255,.78); margin-top:12px;
+              max-width:1460px; max-height:66px; overflow:hidden; text-shadow:0 2px 10px rgba(0,0,0,.75); }
+
+  /* .seekbar */
+  .seekbar { position:absolute; left:100px; right:100px; bottom:170px; height:10px; z-index:3;
+             border-radius:5px; background:rgba(255,255,255,.28); }
+  .seekbar .buffered { position:absolute; left:0; top:0; height:10px; border-radius:5px;
+                       background:rgba(123,91,245,.35); width:61%; }
+  .seekbar .fill { position:absolute; left:0; top:0; height:10px; border-radius:5px;
+                   background:#7B5BF5; width:42%; z-index:1; }
+  .seekbar .knob { position:absolute; top:50%; left:42%; width:28px; height:28px; border-radius:50%;
+                   background:#5C3FCB; margin-left:-14px; transform:translateY(-50%); z-index:2; }
+
+  /* .player-controls — icon-only, real SVG assets */
+  .player-controls { position:absolute; left:100px; right:100px; bottom:62px; height:74px; z-index:3; }
+  .pbtn { display:inline-block; width:52px; height:52px; margin-right:26px; border-radius:10px;
+          vertical-align:middle; position:relative; }
+  .pbtn i { position:absolute; left:10px; top:10px; width:32px; height:32px;
+            background-repeat:no-repeat; background-position:center; background-size:contain; opacity:.82; }
+  .pbtn.playpause { width:80px; height:80px; margin-right:34px; border-radius:50%;
+                    background:rgba(123,91,245,.32); vertical-align:middle; }
+  .pbtn.playpause.focused { background:rgba(123,91,245,.32); }
+  .pbtn.playpause i { left:16px; top:16px; width:48px; height:48px; opacity:1; }
+  .time { position:absolute; right:0; top:0; font-size:23px; color:rgba(255,255,255,.75);
+          line-height:74px; }
+
+  /* .next-episode card — real position right:60 bottom:60 */
+  .next-episode { position:absolute; right:60px; bottom:60px; z-index:6; }
+  .ne-card { display:flex; align-items:center; width:620px; min-height:112px; padding:12px 16px;
+    border-radius:14px; background:rgba(12,11,17,.82); border:1px solid rgba(255,255,255,.1);
+    box-shadow:0 10px 28px rgba(0,0,0,.6); }
+  .ne-info { flex:1; min-width:0; }
+  .ne-kicker { font-size:15px; line-height:18px; letter-spacing:2px; color:rgba(255,255,255,.62);
+               font-weight:700; margin-bottom:5px; }
+  .ne-title { font-size:21px; line-height:28px; font-weight:700; color:#fff; white-space:nowrap;
+              overflow:hidden; text-overflow:ellipsis; text-shadow:0 2px 6px rgba(0,0,0,.85); }
+  .ne-progress { height:4px; margin-top:9px; width:64px; border-radius:2px; background:#2ECC71;
+                 box-shadow:0 0 8px rgba(46,204,113,.6); }
+  .ne-action { flex:none; margin-left:18px; padding:14px 20px; border-radius:10px;
+    background:rgba(46,204,113,.16); color:#2ECC71; border:2px solid rgba(46,204,113,.5);
+    font-size:21px; font-weight:700; white-space:nowrap; }
+
+  /* metadata panel under the mock */
+  .meta { margin-top:18px; background:#18181C; border-radius:12px; padding:18px 22px; }
+  .meta h3 { margin:0 0 12px; font-size:16px; color:#b9a9ff; letter-spacing:1px; text-transform:uppercase; }
+  .meta table { width:100%; border-collapse:collapse; font-size:14px; line-height:1.55; }
+  .meta td { padding:6px 0; vertical-align:top; }
+  .meta td.k { width:150px; color:#8e8a9a; }
+  .meta td.v { color:#d8d5e2; }
+  .meta .overview { color:#c8c4d4; }
+  .meta a { color:#7B5BF5; text-decoration:none; word-break:break-all; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <p class="hint">
+    Realistic <b>paused</b> player screen at the app's true 1920×1080 geometry (shown scaled to 1280×720).
+    Logo, episode still and background are the real Stremio/MetaHub assets; icons are the app's own SVGs.
+    No big title. The episode label <b>S1 E10 • Asylum</b> sits just under the logo (lighter, smaller, gray);
+    the video <b>description</b> is back above the seekbar as it was originally.
+  </p>
+
+  <div class="viewport">
+    <div class="stage">
+      <div class="frame"></div>
+      <div class="pause-underlay"></div>
+      <div class="paused-logo"></div>
+      <div class="paused-desc">S1 E10 • Asylum</div>
+      <div class="osd-clock">21:47</div>
+      <div class="osd-scrim"></div>
+
+      <div class="osd-top">
+        <div class="osd-sub">1080p&nbsp; • &nbsp;👤 243 seeders&nbsp; • &nbsp;<b>↓ 4.2 MB/s</b></div>
+        <div class="osd-desc">If these walls could talk. The brothers investigate a long-shuttered mental asylum that has the power to drive intruders mad… and murderous.</div>
+      </div>
+
+      <div class="seekbar">
+        <div class="buffered"></div><div class="fill"></div><div class="knob"></div>
+      </div>
+
+      <div class="player-controls">
+        <span class="pbtn playpause focused"><i style="background-image:url('../app-native/assets/icons/play.svg')"></i></span>
+        <span class="pbtn"><i style="background-image:url('../app-native/assets/icons/chevrons_back.svg')"></i></span>
+        <span class="pbtn"><i style="background-image:url('../app-native/assets/icons/episodes_numbered.svg')"></i></span>
+        <span class="pbtn"><i style="background-image:url('../app-native/assets/icons/chevrons_forward.svg')"></i></span>
+        <span class="pbtn"><i style="background-image:url('../app-native/assets/icons/subtitles.svg')"></i></span>
+        <span class="pbtn"><i style="background-image:url('../app-native/assets/icons/audio_tracks.svg')"></i></span>
+        <span class="time">18:24 / 43:12</span>
+      </div>
+      <div class="next-episode">
+        <div class="ne-card">
+          <div class="ne-info">
+            <div class="ne-kicker">UP NEXT</div>
+            <div class="ne-title">S1 E11 • Scarecrow</div>
+            <div class="ne-progress"></div>
+          </div>
+          <div class="ne-action">Next Episode</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="meta">
+    <h3>Metadata used — Supernatural S1 E10 (Stremio Cinemeta / <a href="https://en.wikipedia.org/wiki/Supernatural_season_1">Wikipedia</a>)</h3>
+    <table>
+      <tr><td class="k">Series</td><td class="v">Supernatural (2005–2020) · tt0460681</td></tr>
+      <tr><td class="k">Episode</td><td class="v">S1 E10 — <b>Asylum</b> · tt0460681:1:10 · first aired 2005-11-23</td></tr>
+      <tr><td class="k">OSD description</td><td class="v">Episode overview above the seekbar (<code>.osd-desc</code>, original behaviour)</td></tr>
+      <tr><td class="k">Pause label</td><td class="v">S1 E10 • Asylum <span style="color:#8e8a9a">(<code>.paused-desc</code>, just under the logo)</span></td></tr>
+      <tr><td class="k">Episode overview</td><td class="v overview">If these walls could talk. The brothers investigate a long-shuttered mental asylum that has the power to drive intruders mad… and murderous.</td></tr>
+      <tr><td class="k">Logo asset</td><td class="v"><a href="https://images.metahub.space/logo/medium/tt0460681/img">images.metahub.space/logo/medium/tt0460681/img</a> → <code>docs/mock-assets/supernatural-logo.png</code></td></tr>
+      <tr><td class="k">Episode still</td><td class="v"><a href="https://episodes.metahub.space/tt0460681/1/10/w780.jpg">episodes.metahub.space/tt0460681/1/10/w780.jpg</a> → <code>docs/mock-assets/s1e10-asylum.jpg</code></td></tr>
+      <tr><td class="k">Backdrop</td><td class="v"><code>docs/mock-assets/supernatural-background.jpg</code></td></tr>
+    </table>
+  </div>
+</div>
+</body>
+</html>

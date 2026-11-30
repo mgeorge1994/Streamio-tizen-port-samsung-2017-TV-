@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Stremio Native — Player UI mock</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0b0b0e; color: #fff;
+         font-family: Arial, Helvetica, sans-serif; -webkit-font-smoothing: antialiased; }
+  .wrap { width: 1280px; margin: 24px auto; }
+  .hint { font-size: 14px; color: #8e8a9a; margin: 0 0 18px; line-height: 1.6; }
+  .hint b { color: #b9a9ff; }
+
+  /* the TV frame: 1920x1080 design scaled to 1280x720 */
+  .tv { position: relative; width: 1280px; height: 720px; overflow: hidden;
+        background: #000; border: 1px solid #2a2a30; border-radius: 6px; }
+  .backdrop { position: absolute; inset: 0;
+    background: linear-gradient(90deg, rgba(0,0,0,.85) 0%, rgba(0,0,0,.45) 45%, rgba(0,0,0,.2) 100%),
+                linear-gradient(0deg, rgba(0,0,0,.75) 0%, rgba(0,0,0,0) 55%),
+                #1a1a22; }
+
+  /* ---- OSD above the seekbar (title removed) ---- */
+  .osd-top { position: absolute; left: 40px; bottom: 148px; max-width: 980px; }
+  .osd-sub { font-size: 20px; line-height: 1.2; color: rgba(255,255,255,.66); }
+  .osd-sub b { color: #2ECC71; font-weight: 600; }
+  .osd-desc { font-size: 20px; line-height: 1.35; color: rgba(255,255,255,.78);
+              margin-top: 10px; font-weight: 400; }
+  /* the big bold .osd-title is intentionally NOT present */
+
+  /* ---- seekbar + controls ---- */
+  .seek { position: absolute; left: 40px; right: 40px; bottom: 112px; height: 6px;
+          background: rgba(255,255,255,.28); border-radius: 3px; }
+  .seek .fill { width: 42%; height: 100%; background: #7B5BF5; border-radius: 3px; }
+  .seek .knob { position: absolute; left: 42%; top: -8px; width: 22px; height: 22px;
+                border-radius: 50%; background: #7B5BF5; transform: translateX(-50%); }
+  .times { position: absolute; left: 40px; right: 40px; bottom: 88px; font-size: 17px;
+           color: rgba(255,255,255,.7); display: flex; justify-content: space-between; }
+
+  .controls { position: absolute; left: 40px; bottom: 22px; display: flex; gap: 18px; align-items: center; }
+  .pbtn { width: 46px; height: 46px; border-radius: 50%; background: rgba(255,255,255,.1);
+          display: flex; align-items: center; justify-content: center; font-size: 20px;
+          border: 2px solid transparent; }
+  .pbtn.focused { background: #7B5BF5; border-color: #fff; }
+  .pbtn svg { width: 24px; height: 24px; fill: #fff; }
+  .ctl-label { position: absolute; left: 40px; bottom: 4px; font-size: 12px; color: #7d788c; }
+
+  /* ---- menu drawer (shared) ---- */
+  .pmenu { position: absolute; top: 0; right: 0; bottom: 0; width: 430px; background: #18181C;
+           border-radius: 18px 0 0 18px; box-shadow: -14px 0 30px rgba(0,0,0,.58);
+           padding: 34px 26px 30px; display: none; }
+  .pmenu.open { display: flex; flex-direction: column; }
+  .pmenu.wide { width: 760px; }
+  .pm-title { font-size: 28px; font-weight: 700; margin-bottom: 26px; }
+  .pm-rows { overflow: hidden; }
+  .pm-row { display: flex; align-items: center; min-height: 52px; padding: 10px 14px;
+            margin-bottom: 7px; border-radius: 10px; font-size: 21px; line-height: 27px;
+            color: rgba(255,255,255,.78); white-space: nowrap; }
+  .pm-row.focused { background: #7B5BF5; color: #fff; font-weight: 700; }
+  .pm-row.current { color: #b9a9ff; }
+  .pm-chev { width: 22px; margin-right: 12px; flex: none; color: #b9a9ff; font-weight: 700; }
+  .pm-label { overflow: hidden; text-overflow: ellipsis; }
+  .pm-thumb { width: 96px; height: 54px; object-fit: cover; flex: none;
+              margin-right: 12px; border-radius: 4px; background: #000; }
+
+  /* stacked drawers for the submenu example */
+  .pmenu.level0 { right: 0; z-index: 2; }
+  .pmenu.level1 { right: 406px; z-index: 3; }
+
+  .caption { margin-top: 10px; font-size: 13px; color: #6f6b7c; line-height: 1.5; }
+  .caption b { color: #9d94c9; }
+
+  .screens { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .screens .tv { width: 620px; height: 349px; }
+  .screens .osd-top { left: 20px; bottom: 80px; max-width: 470px; }
+  .screens .osd-sub, .screens .osd-desc { font-size: 14px; }
+  .screens .seek { left: 20px; right: 20px; bottom: 56px; }
+  .screens .times { display: none; }
+  .screens .controls { left: 20px; bottom: 12px; gap: 10px; }
+  .screens .pbtn { width: 32px; height: 32px; font-size: 14px; }
+  .screens .pmenu { width: 240px; padding: 18px 14px; }
+  .screens .pm-title { font-size: 19px; margin-bottom: 14px; }
+  .screens .pm-row { font-size: 14px; line-height: 18px; min-height: 36px; padding: 6px 8px; }
+  .screens .pm-thumb { width: 56px; height: 32px; margin-right: 8px; }
+  .screens .pmenu.level1 { right: 230px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <p class="hint">
+    Mock of the changes: <b>no big title</b> in the OSD — quality, seeders and green download speed keep their
+    current spot; the video <b>description</b> is restored just above the seekbar as it was originally. The short episode
+    label <b>S2 E12 • When Devil Walked the Earth</b> sits under the title logo in lighter 30&nbsp;px gray text.
+    The <b>numbered-list icon</b> is between prev/next and opens all episodes
+    of the show, across seasons, with thumbnails. The subtitles menu gains a <b>Subtitle file</b> picker.
+  </p>
+
+  <!-- ===== Full-size: episode list open ===== -->
+  <div class="tv">
+    <div class="backdrop"></div>
+    <div class="osd-top">
+      <div class="osd-sub">720p  •  👤 128 seeders  •  <b>↓ 3.4 MB/s</b></div>
+      <div class="osd-desc">Sam and Dean receive a tip from their father, and travel to Rockford, Illinois, to investigate the haunted Roosevelt Asylum…</div>
+    </div>
+    <div class="seek"><div class="fill"></div><div class="knob"></div></div>
+    <div class="times"><span>24:18</span><span>-18:42</span></div>
+    <div class="controls">
+      <div class="pbtn" title="Play/Pause">⏸</div>
+      <div class="pbtn" title="Previous episode">⏮</div>
+      <div class="pbtn focused" title="Episodes (library)">
+        <svg viewBox="0 0 512 512"><path d="M368 90h-224a16 16 0 0 1 0-32h224a16 16 0 0 1 0 32zm32 48H112a16 16 0 0 1 0-32h288a16 16 0 0 1 0 32zm19 304H93a45 45 0 0 1-45-45V199a45 45 0 0 1 45-45h326a45 45 0 0 1 45 45v198a45 45 0 0 1-45 45z"/></svg>
+      </div>
+      <div class="pbtn" title="Next episode">⏭</div>
+      <div class="pbtn" title="Subtitles">CC</div>
+      <div class="pbtn" title="Audio tracks">♫</div>
+    </div>
+    <div class="ctl-label">⏮ previous  •  library = all episodes  •  ⏭ next</div>
+
+    <!-- the drawer opened by the library button -->
+    <div class="pmenu open wide level0">
+      <div class="pm-title">Episodes</div>
+      <div class="pm-rows">
+        <div class="pm-row"><span class="pm-chev"></span><span class="pm-label">S2 E10 • No Exit</span></div>
+        <div class="pm-row"><span class="pm-chev"></span><span class="pm-label">S2 E11 • The Usual Sacrifices</span></div>
+        <div class="pm-row focused current"><img class="pm-thumb" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='96' height='54'><rect width='96' height='54' fill='%23343a4a'/><text x='48' y='32' font-size='12' fill='%23fff' text-anchor='middle'>still</text></svg>" /><span class="pm-chev"></span><span class="pm-label">S2 E12 • When Devil Walked the Earth</span></div>
+        <div class="pm-row"><img class="pm-thumb" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='96' height='54'><rect width='96' height='54' fill='%23343a4a'/><text x='48' y='32' font-size='12' fill='%23fff' text-anchor='middle'>still</text></svg>" /><span class="pm-chev"></span><span class="pm-label">S2 E13 • ...And Then There Were None</span></div>
+        <div class="pm-row"><img class="pm-thumb" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='96' height='54'><rect width='96' height='54' fill='%23343a4a'/><text x='48' y='32' font-size='12' fill='%23fff' text-anchor='middle'>still</text></svg>" /><span class="pm-chev"></span><span class="pm-label">S3 E1 • The Foundry</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== Two smaller: subtitles + file picker ===== -->
+  <div class="screens">
+    <div>
+      <div class="tv">
+        <div class="backdrop"></div>
+        <div class="pmenu open level0">
+          <div class="pm-title">Subtitles</div>
+          <div class="pm-rows">
+            <div class="pm-row"><span class="pm-chev"></span><span class="pm-label">Turn subtitles off</span></div>
+            <div class="pm-row focused"><span class="pm-chev">‹</span><span class="pm-label">Subtitle file: English • S2E12.srt</span></div>
+            <div class="pm-row"><span class="pm-chev">‹</span><span class="pm-label">Language: English</span></div>
+            <div class="pm-row"><span class="pm-chev">‹</span><span class="pm-label">Sync</span></div>
+            <div class="pm-row"><span class="pm-chev">‹</span><span class="pm-label">Captions</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="caption"><b>Subtitles menu</b> — new “Subtitle file” row shows the selected track.</div>
+    </div>
+    <div>
+      <div class="tv">
+        <div class="backdrop"></div>
+        <div class="pmenu open wide level0">
+          <div class="pm-title">Subtitle file</div>
+          <div class="pm-rows">
+            <div class="pm-row focused current"><span class="pm-chev"></span><span class="pm-label">English • Supernatural.S2E12.720p.srt</span></div>
+            <div class="pm-row"><span class="pm-chev"></span><span class="pm-label">English • Supernatural.S2E12.HDTV.srt</span></div>
+            <div class="pm-row"><span class="pm-chev"></span><span class="pm-label">Romanian • Supernatural.S2E12.RO.srt</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="caption"><b>Subtitle file picker</b> — every file returned by the addons, current one marked.</div>
+    </div>
+  </div>
+
+  <div class="caption" style="margin-top:22px">
+    Colours and spacing match the existing app (<b>#7B5BF5</b> focus, <b>#2ECC71</b> green speed,
+    <b>#18181C</b> drawer). The real TV renders at 1920×1080, so the description is 24&nbsp;px / normal weight.
+  </div>
+</div>
+</body>
+</html>

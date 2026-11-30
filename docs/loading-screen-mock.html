@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Stremio Native — loading screen mock (Supernatural)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; background:#0b0b0e; color:#fff; font-family:Arial,Helvetica,sans-serif; }
+  .wrap { width:1280px; margin:24px auto 60px; }
+  h1 { font-size:22px; margin:0 0 6px; }
+  .hint { font-size:14px; color:#8e8a9a; line-height:1.6; margin:0 0 16px; }
+  .hint b { color:#b9a9ff; }
+  .toolbar { background:#18181d; border:1px solid #2a2733; border-radius:10px;
+             padding:12px 16px; margin-bottom:18px; font-size:14px; color:#c8c4d4; }
+  .toolbar button { font:inherit; color:#fff; background:#24222c; border:1px solid #3a3646;
+                    border-radius:6px; padding:6px 14px; cursor:pointer; margin-right:8px; }
+  .toolbar button.active { background:#7B5BF5; border-color:#7B5BF5; }
+  .toolbar input { vertical-align:middle; width:260px; margin:0 10px; }
+  .toolbar .val { color:#7B5BF5; font-weight:700; }
+  #note { margin-top:8px; color:#8e8a9a; }
+
+  /* 1920x1080 design, scaled to 1280x720 — values below are the real CSS. */
+  .viewport { position:relative; width:1280px; height:720px; overflow:hidden;
+              background:#000; border:1px solid #2a2a30; }
+  .stage { position:absolute; left:0; top:0; width:1920px; height:1080px;
+           transform:scale(0.6666667); transform-origin:0 0; background:#000; }
+
+  /* PROPOSED: logo +20%, info -13%. */
+  .torrent-loader { position:absolute; left:50%; top:50%; width:980px;
+                    margin-left:-490px; margin-top:-175px; text-align:center; }
+  .tl-logo { position:relative; width:720px; height:264px; margin:0 auto 34px; overflow:hidden; }
+  .tl-logo-base,.tl-logo-color { position:absolute; left:0; top:0; width:720px; height:264px;
+    background-repeat:no-repeat; background-position:center; background-size:contain;
+    background-image:url('mock-assets/supernatural-logo.png'); }
+  .tl-logo-base { opacity:.18; }
+  .tl-logo-mask { position:absolute; left:0; top:0; width:42%; height:264px;
+                  overflow:hidden; transition:width .2s ease-out; }
+  .tl-logo-color { opacity:1; }
+  .tl-stats { display:flex; justify-content:center; }
+  .tl-stat { width:210px; text-align:center; }
+  .tl-stat span { display:block; font-size:16.2px; letter-spacing:1.6px;
+                  color:rgba(249,249,251,.45); text-transform:uppercase; margin-bottom:8px; }
+  .tl-stat b { display:block; font-size:26.1px; font-weight:600; color:#F9F9FB; }
+  .tl-stat b.purple { color:#7B5BF5; }
+
+  /* CURRENT, for A/B comparison. */
+  body.current .torrent-loader { margin-top:-160px; }
+  body.current .tl-logo,
+  body.current .tl-logo-base,
+  body.current .tl-logo-color,
+  body.current .tl-logo-mask { width:600px; height:220px; }
+  body.current .tl-stat span { font-size:18px; }
+  body.current .tl-stat b { font-size:29px; }
+
+  /* Settings > Show loading stats is Off by default. */
+  body.no-stats .torrent-loader { margin-top:-132px; }
+  body.no-stats .tl-logo { margin-bottom:0; }
+  body.no-stats .tl-stats { display:none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Video loading screen — Supernatural</h1>
+  <p class="hint">
+    Real 1920×1080 CSS, scaled to 1280×720. <b>Proposed:</b> logo 600×220 → <b>720×264</b>
+    (+20%); info text 18/29px → <b>16.2/26.1px</b> (−10%). Stats are hidden by default;
+    use the Stats button to preview the setting. Drag the slider to simulate buffering.
+  </p>
+  <div class="toolbar">
+    <button id="btn-current">Current</button>
+    <button id="btn-proposed" class="active">Proposed</button>
+    <button id="btn-stats" style="margin-left:18px">Stats: Off</button>
+    <span style="margin-left:18px">Buffer fill:</span>
+    <input id="fill" type="range" min="0" max="100" value="42">
+    <span class="val" id="fill-val">42%</span>
+    <div id="note">Showing proposed sizes: logo 720×264, stats 16.2/26.1px.</div>
+  </div>
+
+  <div class="viewport">
+    <div class="stage">
+      <div class="torrent-loader" id="torrent-loader">
+        <div class="tl-logo" id="tl-logo">
+          <div class="tl-logo-base"></div>
+          <div class="tl-logo-mask" id="tl-logo-mask"><div class="tl-logo-color"></div></div>
+        </div>
+        <div class="tl-stats">
+          <div class="tl-stat"><span>Seeders</span><b class="purple">126</b></div>
+          <div class="tl-stat"><span>Download speed</span><b>8.42 MB/s</b></div>
+          <div class="tl-stat"><span>Downloaded</span><b>164.3 MB</b></div>
+          <div class="tl-stat"><span>Peers</span><b>41</b></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+var mockMode = 'proposed', statsOn = false;
+function applyMock() {
+  var cls = (mockMode === 'current' ? 'current ' : '') + (statsOn ? '' : 'no-stats');
+  document.body.className = cls.replace(/\s+$/, '');
+  document.getElementById('btn-current').className = mockMode === 'current' ? 'active' : '';
+  document.getElementById('btn-proposed').className = mockMode === 'current' ? '' : 'active';
+  var sb = document.getElementById('btn-stats');
+  sb.className = statsOn ? 'active' : '';
+  sb.innerHTML = statsOn ? 'Stats: On' : 'Stats: Off';
+  var sizes = mockMode === 'current' ? 'logo 600×220, stats 18/29px' : 'logo 720×264, stats 16.2/26.1px';
+  document.getElementById('note').innerHTML = 'Showing ' +
+    (mockMode === 'current' ? 'current' : 'proposed') + ' sizes: ' + sizes +
+    '. Stats ' + (statsOn ? 'shown' : 'hidden') + '.';
+}
+function setMode(mode) { mockMode = mode; applyMock(); }
+function setStats(on) { statsOn = on; applyMock(); }
+function setFill(v) {
+  document.getElementById('tl-logo-mask').style.width = v + '%';
+  document.getElementById('fill-val').innerHTML = v + '%';
+}
+document.getElementById('btn-current').onclick = function () { setMode('current'); };
+document.getElementById('btn-proposed').onclick = function () { setMode('proposed'); };
+document.getElementById('btn-stats').onclick = function () { setStats(!statsOn); };
+document.getElementById('fill').oninput = function () { setFill(this.value); };
+setMode('proposed');
+setStats(false);
+setFill(42);
+</script>
+</body>
+</html>

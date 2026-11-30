@@ -43,12 +43,23 @@ cp "$ROOT/signed/Stremio Native.wgt" "$ROOT/signed/StremioNative_v$VER.wgt"
 echo "== 5/6 install"
 "$TIZEN" install -n "$ROOT/signed/StremioNative_v$VER.wgt" -t "${TV_NAME:-UE50MU6102}"
 
-echo "== 6/6 log receiver + launch"
-if ! curl -s -m 2 http://127.0.0.1:8877/health >/dev/null; then
-  nohup python3 "$ROOT/tools/tv-log-server.py" >/tmp/tv-log-server.out 2>&1 &
-  sleep 1; echo "   log server started (port 8877)"
+echo "== 6/6 log/state bridge + launch"
+# Always restart: source changes to tv-log-server.py must take effect on deploy.
+pkill -f "$ROOT/tools/tv-log-server.py" >/dev/null 2>&1 || true
+sleep 0.3
+nohup python3 "$ROOT/tools/tv-log-server.py" >/tmp/tv-log-server.out 2>&1 &
+bridge_ok=0
+for i in 1 2 3 4 5; do
+  if curl -s -m 2 http://127.0.0.1:8877/health >/dev/null; then
+    bridge_ok=1
+    break
+  fi
+  sleep 1
+done
+if [ "$bridge_ok" = "1" ]; then
+  echo "   log/state bridge running (port 8877)"
 else
-  echo "   log server already running"
+  echo "   WARNING: log/state bridge failed to start"
 fi
 "$TIZEN" run -p stremiotv2.stremio -t "${TV_NAME:-UE50MU6102}"
 

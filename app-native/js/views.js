@@ -1535,6 +1535,13 @@ var Views = (function () {
         App.toast('Show clock: ' + (!showClock ? 'On' : 'Off'));
         settings(box);
       });
+      var showLoadStats = U.get('showLoadStats', false) === true;
+      row('Show loading stats', showLoadStats ? 'On' : 'Off',
+        'Seeders, speed, downloaded and peers while a torrent loads', function () {
+          U.set('showLoadStats', !showLoadStats);
+          App.toast('Show loading stats: ' + (!showLoadStats ? 'On' : 'Off'));
+          settings(box);
+        });
       function minutesRow(label, key, def, hint) {
         var cur = Number(U.get(key, def)) || def;
         row(label, cur + ' min before the end', hint, function () {

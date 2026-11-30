@@ -387,7 +387,7 @@ body.page-loading .tab.focused .bar{background:#7B5BF5}
 .pbtn.playpause{width:80px;height:80px;margin-right:34px;border-radius:50%;background:rgba(255,255,255,.12)}
 .pbtn.playpause.focused{background:rgba(123,91,245,.32)}
 .pbtn.playpause i{left:16px;top:16px;width:48px;height:48px}
-.time{font-size:23px;color:rgba(255,255,255,.75);display:inline-block;vertical-align:middle;line-height:88px;margin-left:10px}
+.time{position:absolute;right:0;top:0;font-size:23px;color:rgba(255,255,255,.75);line-height:74px}
 /* V3 continuous split drawer. Every level is fully opaque, full height and
    borderless; each submenu sits to the left of its parent with a soft shadow. */
 .player-menu{position:absolute;left:0;top:0;width:1920px;height:1080px;z-index:8;pointer-events:none;display:none}
@@ -398,6 +398,8 @@ body.page-loading .tab.focused .bar{background:#7B5BF5}
   white-space:nowrap;color:rgba(255,255,255,.86);text-shadow:0 2px 5px rgba(0,0,0,.9)}
 .pm-panel.level-0,.pm-panel.level-1,.pm-panel.level-2,.pm-panel.level-3,.pm-panel.level-4,.pm-panel.level-5{
   background:#18181C}
+/* Episode drawer: wide enough for the full "S# E# • Title", with a still. */
+.pm-panel.with-thumbs{width:820px}
 .pm-head{flex:none;margin-bottom:30px}
 .pm-crumb{font-size:17px;line-height:22px;color:#b9a9ff;font-weight:700;letter-spacing:1px;margin-bottom:18px}
 .pm-title{font-size:34px;line-height:42px;font-weight:700;color:#fff}
@@ -411,6 +413,14 @@ body.page-loading .tab.focused .bar{background:#7B5BF5}
 .pm-chev{display:inline-block;width:22px;margin-right:14px;flex:none;font-size:30px;line-height:1;color:#b9a9ff;font-weight:700}
 .pm-row.focused .pm-chev,.pm-row.path .pm-chev{color:#fff}
 .pm-label{display:inline-block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pm-panel.with-thumbs .pm-chev{display:none}
+.pm-panel.with-thumbs .pm-row{min-height:104px;padding:8px 18px;font-size:24px;line-height:30px}
+.pm-panel.with-thumbs .pm-thumb{flex:none;width:152px;height:86px;margin-right:16px;border-radius:8px;overflow:hidden;
+  background:#18181C url('../assets/icons/episodes_numbered.svg') no-repeat center/44px;
+  box-shadow:0 2px 10px rgba(0,0,0,.5)}
+.pm-panel.with-thumbs .pm-thumb-img{display:block;width:100%;height:100%;object-fit:cover}
+.pm-panel.with-thumbs .pm-label-wrap{display:block;flex:1;min-width:0;white-space:normal}
+.pm-panel.with-thumbs .pm-label{display:block;white-space:normal;overflow:visible;text-overflow:clip;word-wrap:break-word}
 .pm-note{flex:none;margin-top:22px;padding-top:18px;
   font-size:17px;line-height:24px;color:#b5b0c4;white-space:normal}
 /* V2 Up-next card: title/progress and action only, no thumbnail. Only the
@@ -441,18 +451,20 @@ body.page-loading .tab.focused .bar{background:#7B5BF5}
 .tl-curtain{position:absolute;left:0;top:0;width:1920px;height:1080px;background:#000;opacity:1;
   transition:opacity 1s linear;pointer-events:none;z-index:4}
 .tl-curtain.hidden{opacity:0}
-.torrent-loader{position:absolute;left:50%;top:50%;width:980px;margin-left:-490px;margin-top:-160px;text-align:center;opacity:1;
+.torrent-loader{position:absolute;left:50%;top:50%;width:980px;margin-left:-490px;margin-top:-175px;text-align:center;opacity:1;
   transition:opacity .5s linear;pointer-events:none;z-index:5}
 .torrent-loader.hidden{opacity:0}
-.tl-logo{position:relative;width:600px;height:220px;margin:0 auto 34px;overflow:hidden}
-.tl-logo-base,.tl-logo-color{position:absolute;left:0;top:0;width:600px;height:220px;background-repeat:no-repeat;background-position:center;background-size:contain}
+.torrent-loader.no-stats{margin-top:-132px}
+.torrent-loader.no-stats .tl-logo{margin-bottom:0}
+.tl-logo{position:relative;width:720px;height:264px;margin:0 auto 34px;overflow:hidden}
+.tl-logo-base,.tl-logo-color{position:absolute;left:0;top:0;width:720px;height:264px;background-repeat:no-repeat;background-position:center;background-size:contain}
 .tl-logo-base{opacity:.18}
-.tl-logo-mask{position:absolute;left:0;top:0;width:0;height:220px;overflow:hidden;transition:width .45s ease-out}
+.tl-logo-mask{position:absolute;left:0;top:0;width:0;height:264px;overflow:hidden;transition:width .45s ease-out}
 .tl-logo-color{opacity:1}
 .tl-stats{display:flex;justify-content:center}
 .tl-stat{width:210px;text-align:center}
-.tl-stat span{display:block;font-size:18px;letter-spacing:1.6px;color:rgba(249,249,251,.45);text-transform:uppercase;margin-bottom:8px}
-.tl-stat b{display:block;font-size:29px;font-weight:600;color:#F9F9FB}
+.tl-stat span{display:block;font-size:16.2px;letter-spacing:1.6px;color:rgba(249,249,251,.45);text-transform:uppercase;margin-bottom:8px}
+.tl-stat b{display:block;font-size:26.1px;font-weight:600;color:#F9F9FB}
 .tl-stat b.purple{color:#7B5BF5}
 /* Engine diagnostics line (red) hidden from the loading screen; still sent to the debug log. */
 .tl-diag{display:none}
@@ -468,10 +480,18 @@ body.page-loading .tab.focused .bar{background:#7B5BF5}
   mask-image:linear-gradient(to bottom,#000 0%,rgba(0,0,0,0) 100%)}
 .pause-underlay.show{opacity:1}
 /* API title logo: top-left inset of 100 px, 10% larger than the original art. */
-.paused-logo{position:absolute;left:100px;top:100px;width:1014px;height:264px;background-repeat:no-repeat;
+.paused-logo{position:absolute;left:100px;top:180px;width:1115px;height:290px;background-repeat:no-repeat;
   background-position:left center;background-size:contain;pointer-events:none;opacity:0;
   transition:opacity .2s;z-index:2}
 .paused-logo.show{opacity:1}
+/* Pause-only description directly under the title logo: lighter, smaller, gray.
+   Outside .player-osd so it survives the controls auto-expire timer. */
+.paused-desc{position:absolute;left:180px;top:412px;max-width:934px;z-index:2;
+  font-size:30px;line-height:1.3;font-weight:400;color:rgba(255,255,255,.62);
+  text-shadow:0 2px 8px rgba(0,0,0,.9);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  pointer-events:none;opacity:0;transition:opacity .2s}
+.paused-desc:empty{display:none}
+.paused-desc.show{opacity:1}
 @-webkit-keyframes spin{to{-webkit-transform:rotate(360deg);transform:rotate(360deg)}}
 @keyframes spin{to{transform:rotate(360deg)}}
 #keyboard-layer,#modal-layer{z-index:130}

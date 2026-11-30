@@ -155,6 +155,17 @@ var API = (function () {
   function apiErrorText(d) {
     return (d && d.error && d.error.message) || (d && d.message) || 'Request failed';
   }
+  function isSessionError(d) {
+    var msg = String((d && d.error && d.error.message) || (d && d.message) || '');
+    return /session does not exist|invalid session|session expired/i.test(msg);
+  }
+  function clearStaleSession(where, d) {
+    if (!isSessionError(d)) return false;
+    logout();
+    lastPushError = 'Session expired — sign in again';
+    logSync('session-expired', { where: where });
+    return true;
+  }
   function apiResult(d, cb, err) {
     if (apiFailed(d)) { if (err) err(apiErrorText(d)); return; }
     cb(d.result || d);
@@ -772,7 +783,11 @@ var API = (function () {
     var finished = false;
     function ok(d) {
       if (finished) return;
-      if (d && d.meta && (d.meta.name || d.meta.id)) { finished = true; metaCache[mk] = d; cb(d); return true; }
+      if (d && d.meta && (d.meta.name || d.meta.id)) {
+        finished = true; metaCache[mk] = d;
+        if (type === 'series') importCloudWatched(id);
+        cb(d); return true;
+      }
       return false;
     }
     function tryAddons() {
@@ -991,26 +1006,465 @@ var API = (function () {
 
   /* local library, optionally synced from the signed-in Stremio account */
   function library() { return U.get('library', []); }
+  function copyObj(o) {
+    if (!o) return {};
+    try { return JSON.parse(JSON.stringify(o)); } catch (e) { return {}; }
+  }
+  function nowIso(ms) {
+    var t = Number(ms) || Date.now();
+    try { return new Date(t).toISOString(); } catch (e) { return ''; }
+  }
+  function cloudLibrary() { return U.get('cloudLibrary', {}); }
+  function syncQueue() { return U.get('syncQueue', {}); }
+
+  // Diagnostic-only mirror of the player log host. Never send auth keys; just
+  // enough to prove a datastorePut happened and what the API answered.
+  var SYNC_LOG_HOST = 'http://192.168.0.136:8877';
+  var lastPushError = '';
+  function logSync(kind, extra) {
+    try {
+      var payload = { kind: 'sync-' + kind, ts: Date.now ? Date.now() : (new Date()).getTime() };
+      for (var k in extra) if (extra.hasOwnProperty(k)) payload[k] = extra[k];
+      var x = new XMLHttpRequest();
+      x.open('POST', SYNC_LOG_HOST + '/log', true);
+      x.setRequestHeader('Content-Type', 'application/json');
+      x.timeout = 1200;
+      var release = function () {
+        x.onload = x.onerror = x.ontimeout = x.onabort = null;
+        x = null;
+      };
+      x.onload = release; x.onerror = release; x.ontimeout = release; x.onabort = release;
+      try { x.send(JSON.stringify(payload)); } catch (e) { release(); }
+    } catch (e) {}
+  }
+
+  /* Stremio's watched-episode bitfield is a zlib-compressed byte array.
+     Chromium 47 has no CompressionStream, so keep the tiny ES5 codec local:
+     stored DEFLATE blocks for writing, a full canonical-Huffman reader for
+     merging the bitfield already stored on the account. */
+  function adler32(bytes) {
+    var a = 1, b = 0, i;
+    for (i = 0; i < bytes.length; i++) {
+      a = (a + bytes[i]) % 65521;
+      b = (b + a) % 65521;
+    }
+    return (((b << 16) | a) >>> 0);
+  }
+  function bytesToBase64(bytes) {
+    var s = '', i;
+    for (i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+  }
+  function base64ToBytes(s) {
+    var bin = atob(String(s || '')), out = [], i;
+    for (i = 0; i < bin.length; i++) out.push(bin.charCodeAt(i));
+    return out;
+  }
+  function zlibStored(bytes) {
+    var out = [0x78, 0x01], off = 0, i, n, ad;
+    if (!bytes.length) out.push(0x01, 0, 0, 0xff, 0xff);
+    while (off < bytes.length) {
+      n = Math.min(65535, bytes.length - off);
+      out.push((off + n >= bytes.length) ? 1 : 0, n & 255, (n >> 8) & 255,
+        (~n) & 255, ((~n) >> 8) & 255);
+      for (i = 0; i < n; i++) out.push(bytes[off + i]);
+      off += n;
+    }
+    ad = adler32(bytes);
+    out.push((ad >>> 24) & 255, (ad >>> 16) & 255, (ad >>> 8) & 255, ad & 255);
+    return bytesToBase64(out);
+  }
+  function BitReader(bytes, pos) {
+    this.b = bytes; this.p = pos || 0; this.bitPos = 0;
+  }
+  BitReader.prototype.bit = function () {
+    if (this.p >= this.b.length) throw new Error('DEFLATE: short stream');
+    var v = (this.b[this.p] >> this.bitPos) & 1;
+    this.bitPos++;
+    if (this.bitPos === 8) { this.bitPos = 0; this.p++; }
+    return v;
+  };
+  BitReader.prototype.bits = function (n) {
+    var v = 0, i;
+    for (i = 0; i < n; i++) v |= this.bit() << i;
+    return v;
+  };
+  BitReader.prototype.align = function () {
+    if (this.bitPos) { this.bitPos = 0; this.p++; }
+  };
+  function buildHuffman(lengths) {
+    var counts = [], next = [], map = {}, maxLen = 0, i, bits, code = 0;
+    for (i = 0; i < lengths.length; i++) {
+      counts[lengths[i]] = (counts[lengths[i]] || 0) + 1;
+      if (lengths[i] > maxLen) maxLen = lengths[i];
+    }
+    if (!maxLen) return { map: map, maxLen: 0 };
+    for (bits = 1; bits <= maxLen; bits++) {
+      code = (code + (counts[bits - 1] || 0)) << 1;
+      next[bits] = code;
+    }
+    for (i = 0; i < lengths.length; i++) {
+      var len = lengths[i];
+      if (len) map[(len << 15) | next[len]++] = i;
+    }
+    return { map: map, maxLen: maxLen };
+  }
+  function decodeSymbol(r, h) {
+    var code = 0, len, v;
+    for (len = 1; len <= h.maxLen; len++) {
+      code = (code << 1) | r.bit();
+      v = h.map[(len << 15) | code];
+      if (v !== undefined) return v;
+    }
+    throw new Error('DEFLATE: bad Huffman code');
+  }
+  var LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+  var LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+  var DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+  var DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+  var CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+  function inflateZlib(bytes) {
+    if (bytes.length < 6 || bytes[0] !== 0x78) throw new Error('zlib: bad header');
+    var r = new BitReader(bytes, 2), out = [], i, final, type, n, nlen, sym, li, ds;
+    while (true) {
+      final = r.bit(); type = r.bits(2);
+      if (type === 0) {
+        r.align();
+        n = bytes[r.p] | (bytes[r.p + 1] << 8); r.p += 2;
+        nlen = bytes[r.p] | (bytes[r.p + 1] << 8); r.p += 2;
+        if ((n ^ 0xffff) !== nlen) throw new Error('DEFLATE: bad stored length');
+        for (i = 0; i < n; i++) out.push(bytes[r.p++]);
+      } else if (type === 1 || type === 2) {
+        var ll = [], dl = [], litH, distH, total, lens = [], rep;
+        if (type === 1) {
+          for (i = 0; i < 288; i++) ll[i] = (i <= 143) ? 8 : (i <= 255) ? 9 : (i <= 279) ? 7 : 8;
+          for (i = 0; i < 32; i++) dl[i] = 5;
+        } else {
+          var hlit = r.bits(5) + 257, hdist = r.bits(5) + 1, hclen = r.bits(4) + 4;
+          var cl = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+          for (i = 0; i < hclen; i++) cl[CL_ORDER[i]] = r.bits(3);
+          var clH = buildHuffman(cl);
+          total = hlit + hdist;
+          while (lens.length < total) {
+            sym = decodeSymbol(r, clH);
+            if (sym < 16) lens.push(sym);
+            else if (sym === 16) {
+              rep = 3 + r.bits(2);
+              while (rep-- > 0) lens.push(lens.length ? lens[lens.length - 1] : 0);
+            } else if (sym === 17) {
+              rep = 3 + r.bits(3);
+              while (rep-- > 0) lens.push(0);
+            } else {
+              rep = 11 + r.bits(7);
+              while (rep-- > 0) lens.push(0);
+            }
+          }
+          ll = lens.slice(0, hlit); dl = lens.slice(hlit, hlit + hdist);
+        }
+        litH = buildHuffman(ll); distH = buildHuffman(dl);
+        while (true) {
+          sym = decodeSymbol(r, litH);
+          if (sym < 256) out.push(sym);
+          else if (sym === 256) break;
+          else {
+            li = sym - 257;
+            n = LEN_BASE[li] + r.bits(LEN_EXTRA[li]);
+            ds = decodeSymbol(r, distH);
+            var dist = DIST_BASE[ds] + r.bits(DIST_EXTRA[ds]);
+            if (dist > out.length) throw new Error('DEFLATE: bad distance');
+            for (i = 0; i < n; i++) out.push(out[out.length - dist]);
+          }
+        }
+      } else throw new Error('DEFLATE: bad block type');
+      if (final) break;
+    }
+    return out;
+  }
+  function sortedSeriesVideos(seriesId) {
+    var c = metaCache['series|' + seriesId];
+    var videos = (c && c.meta && c.meta.videos) ? c.meta.videos : [];
+    var out = videos.slice();
+    out.sort(function (a, b) {
+      var sa = Number(a.season) || 0, sb = Number(b.season) || 0;
+      if (sa !== sb) return sa - sb;
+      var ea = Number(a.episode) || 0, eb = Number(b.episode) || 0;
+      if (ea !== eb) return ea - eb;
+      var ra = Date.parse(a.released || a.releaseDate || '') || 0;
+      var rb = Date.parse(b.released || b.releaseDate || '') || 0;
+      return ra - rb;
+    });
+    return out;
+  }
+  // Decode an account bitfield into local watched markers. The anchor is the
+  // last watched video id; the bitfield can be shifted relative to that id.
+  function decodeWatchedBitField(str, videos, cb) {
+    if (!str || !videos.length) return;
+    try {
+      var parts = String(str).split(':');
+      if (parts.length < 3) return;
+      var packed = parts.pop(), anchorLen = parseInt(parts.pop(), 10), anchorId = parts.join(':');
+      var anchorIdx = -1, i;
+      for (i = 0; i < videos.length; i++) if (videos[i].id === anchorId) { anchorIdx = i; break; }
+      if (anchorIdx < 0 || !isFinite(anchorLen)) return;
+      var bytes = inflateZlib(base64ToBytes(packed)), offset = anchorLen - anchorIdx - 1;
+      for (i = 0; i < videos.length; i++) {
+        var src = i + offset;
+        if (src >= 0 && src < bytes.length * 8 && ((bytes[src >> 3] >> (src & 7)) & 1))
+          cb(videos[i].id);
+      }
+    } catch (e) {}
+  }
+  function importCloudWatched(id, item) {
+    var cloudItem = item || cloudLibrary()[id], st = cloudItem && cloudItem.state;
+    if (!st || !st.watched) return;
+    var w = watched(), changed = false;
+    decodeWatchedBitField(st.watched, sortedSeriesVideos(id), function (vid) {
+      if (!w[vid]) { w[vid] = 1; changed = true; }
+    });
+    if (changed) U.set('watched', w);
+  }
+  function watchedBitField(seriesId) {
+    var w = watched(), videos = sortedSeriesVideos(seriesId), marked = {}, unwatched = {}, i, k;
+    var cloudItem = cloudLibrary()[seriesId], cloudWatched = cloudItem && cloudItem.state && cloudItem.state.watched;
+    for (k in w) if (w.hasOwnProperty(k) && !w[k]) unwatched[k] = 1;
+    if (videos.length && cloudWatched)
+      decodeWatchedBitField(cloudWatched, videos, function (vid) {
+        if (!unwatched[vid]) marked[vid] = 1;
+      });
+    for (k in w) {
+      if (w.hasOwnProperty(k) && w[k]) {
+        for (i = 0; i < videos.length; i++) if (videos[i].id === k) marked[k] = 1;
+      }
+    }
+    var last = -1, indexes = [];
+    for (i = 0; i < videos.length; i++) if (marked[videos[i].id]) { indexes.push(i); last = i; }
+    if (!indexes.length) {
+      // No episode list yet: a single watched episode can still be anchored on
+      // its own id (Stremio shifts a short bitfield onto that episode).
+      var ids = [];
+      for (k in w) if (w.hasOwnProperty(k) && w[k] && k.indexOf(seriesId + ':') === 0) ids.push(k);
+      if (ids.length === 1) return ids[0] + ':1:' + zlibStored([1]);
+      return cloudWatched || null;   // never wipe account state we cannot merge
+    }
+    var bytes = [], len = Math.ceil(videos.length / 8);
+    for (i = 0; i < len; i++) bytes.push(0);
+    for (i = 0; i < indexes.length; i++) bytes[indexes[i] >> 3] |= (1 << (indexes[i] & 7));
+    return videos[last].id + ':' + (last + 1) + ':' + zlibStored(bytes);
+  }
+  function libraryIdFor(id) {
+    var l = library(), i, m = /^(.*):\d+:\d+$/.exec(String(id || ''));
+    if (m) {
+      for (i = 0; i < l.length; i++) if (l[i].id === m[1]) return m[1];
+      return m[1];
+    }
+    for (i = 0; i < l.length; i++) if (l[i].id === id) return id;
+    var pg = U.get('progress', {}), key;
+    for (key in pg) if (pg.hasOwnProperty(key) && pg[key] && pg[key].videoId === id) return key;
+    return id;
+  }
+  function buildLibraryItem(id, localOverride, removed) {
+    var local = localOverride || inLibrary(id) || {};
+    var cloud = copyObj(cloudLibrary()[id] || local.cloud || {});
+    var now = Date.now(), mtimeMs = now, cm;
+    if (cloud._mtime) {
+      cm = Date.parse(cloud._mtime);
+      if (cm && cm >= mtimeMs) mtimeMs = cm + 1;
+    }
+    var out = cloud._id ? cloud : {
+      _id: id, name: local.name || id, type: local.type || 'movie',
+      poster: local.poster || null, posterShape: 'poster', removed: false,
+      temp: !!local.temp, _ctime: nowIso(now), _mtime: nowIso(mtimeMs),
+      state: {}, behaviorHints: {}
+    };
+    out._id = id;
+    out.name = local.name || out.name || id;
+    out.type = local.type || out.type || 'movie';
+    if (!out.poster && local.poster) out.poster = local.poster;
+    // Stremio hides temp (Continue Watching) items from My Library by marking
+    // them removed:true,temp:true, while an explicit Library removal is
+    // removed:true,temp:false.
+    out.removed = removed ? true : !!local.temp;
+    out.temp = removed ? false : !!local.temp;
+    if (!out._ctime) out._ctime = nowIso(now);
+    out._mtime = nowIso(mtimeMs);
+    if (!out.state) out.state = {};
+    if (!out.behaviorHints) out.behaviorHints = {};
+    var st = out.state, pg = progress(id), w = watched(), stamp = w[id];
+    st.timeWatched = Number(st.timeWatched) || 0;
+    st.timeOffset = Number(st.timeOffset) || 0;
+    st.overallTimeWatched = Number(st.overallTimeWatched) || 0;
+    st.timesWatched = Number(st.timesWatched) || 0;
+    st.flaggedWatched = Number(st.flaggedWatched) || 0;
+    st.duration = Number(st.duration) || 0;
+    st.noNotif = !!st.noNotif;
+    if (pg && Number(pg.dur) > 0 && Number(pg.pos) >= 0) {
+      st.timeOffset = Math.round(Number(pg.pos) * 1000);
+      st.duration = Math.round(Number(pg.dur) * 1000);
+      if (pg.videoId) st.video_id = pg.videoId;
+      if (pg.at) st.lastWatched = nowIso(pg.at);
+    }
+    if (out.type === 'series') {
+      // A show-level flag would mark every episode; Stremio keeps per-episode
+      // state in `watched`.
+      st.watched = watchedBitField(id);
+    } else {
+      if (stamp) {
+        st.flaggedWatched = 1;
+        st.timesWatched = Math.max(1, st.timesWatched);
+        st.lastWatched = nowIso(stamp);
+      } else {
+        st.flaggedWatched = 0;
+        st.timesWatched = 0;
+      }
+      st.watched = null;
+      if (!st.video_id) st.video_id = null;
+    }
+    if (removed) { st.timeOffset = 0; st.duration = 0; st.watched = null; }
+    return out;
+  }
+  var syncFlushing = false, syncTimer = null, syncCallbacks = [], syncFailures = 0;
+  function scheduleFlush() {
+    if (syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(function () { syncTimer = null; flushSyncQueue(); }, 1200);
+  }
+  function queueLibraryChange(id, localOverride, removed) {
+    if (!id) return;
+    var q = syncQueue();
+    var item = buildLibraryItem(id, localOverride, removed);
+    q[id] = item;
+    U.set('syncQueue', q);
+    logSync('queued', { id: id, removed: !!item.removed, temp: !!item.temp,
+      pending: syncQueueKeys().length, auth: !!auth() && !!auth().authKey });
+    scheduleFlush();
+  }
+  function flushSyncQueue(cb) {
+    var a = auth(), q = syncQueue(), ids = [], changes = [], i, id;
+    if (cb) syncCallbacks.push(cb);
+    for (id in q) if (q.hasOwnProperty(id)) { ids.push(id); changes.push(q[id]); }
+    if (!a || !a.authKey) {
+      if (changes.length) logSync('flush-noauth', { count: changes.length });
+      return;
+    }
+    if (syncFlushing) return;
+    if (!changes.length) {
+      var waiting = syncCallbacks; syncCallbacks = [];
+      for (i = 0; i < waiting.length; i++) waiting[i](null);
+      return;
+    }
+    syncFlushing = true;
+    logSync('flush-start', { count: changes.length, ids: ids.join(','), attempt: syncFailures + 1 });
+    post(API_BASE + '/api/datastorePut',
+      { authKey: a.authKey, collection: 'libraryItem', changes: changes },
+      function (d) {
+        syncFlushing = false;
+        var done = [], j, failed = apiFailed(d), msg = failed ? apiErrorText(d) : '';
+        if (!failed) {
+          syncFailures = 0; lastPushError = '';
+          var cloud = cloudLibrary(), left = syncQueue();
+          for (j = 0; j < ids.length; j++) {
+            cloud[ids[j]] = copyObj(changes[j]);
+            delete left[ids[j]];
+          }
+          U.set('cloudLibrary', cloud); U.set('syncQueue', left);
+          logSync('flush-ok', { count: ids.length, ids: ids.join(',') });
+        } else {
+          syncFailures++;
+          var expired = clearStaleSession('datastorePut', d);
+          lastPushError = expired ? 'Session expired — sign in again' : msg;
+          logSync('flush-api-error', { ids: ids.join(','), error: msg, attempt: syncFailures,
+            expired: expired });
+          if (!expired && syncFailures < 3) setTimeout(flushSyncQueue, 2000);
+        }
+        done = syncCallbacks; syncCallbacks = [];
+        for (j = 0; j < done.length; j++) done[j](failed ? msg : null);
+        if (!failed && syncQueueKeys().length) setTimeout(flushSyncQueue, 500);
+      },
+      function (e) {
+        syncFlushing = false;
+        syncFailures++; lastPushError = String(e);
+        logSync('flush-net-error', { ids: ids.join(','), error: String(e), attempt: syncFailures });
+        if (syncFailures < 3) setTimeout(flushSyncQueue, 2000);
+        var done = syncCallbacks, j; syncCallbacks = [];
+        for (j = 0; j < done.length; j++) done[j](e);
+      });
+  }
+  function syncQueueKeys() {
+    var q = syncQueue(), out = [], id;
+    for (id in q) if (q.hasOwnProperty(id)) out.push(id);
+    return out;
+  }
+  // Only the fields this widget can change. Comparing a fingerprint prevents
+  // the startup backfill from re-pushing unchanged items on every launch.
+  function syncFingerprint(o) {
+    if (!o) return '';
+    var st = o.state || {};
+    return JSON.stringify([o._id || '', o.name || '', o.type || '', o.poster || '',
+      !!o.removed, !!o.temp, Number(st.timeOffset) || 0, Number(st.duration) || 0,
+      st.video_id || '', Number(st.flaggedWatched) || 0, Number(st.timesWatched) || 0,
+      st.watched || '', st.lastWatched || '']);
+  }
+  function collectBackfillIds() {
+    var ids = {}, q = syncQueue(), l = library(), pg = U.get('progress', {}), w = watched();
+    var key, id, i;
+    for (i = 0; i < l.length; i++) if (l[i] && l[i].id && !q[l[i].id]) ids[l[i].id] = l[i];
+    for (key in pg) if (pg.hasOwnProperty(key) && pg[key] && !q[key]) ids[key] = null;
+    for (key in w) if (w.hasOwnProperty(key) && w[key]) {
+      id = libraryIdFor(key);
+      if (id && !q[id]) ids[id] = null;
+    }
+    return ids;
+  }
+  // v1.0.134 only pushed changes made after that install. Push pre-existing
+  // local library/watched/progress once: buildLibraryItem starts from the
+  // account mirror, so already-synced fields are preserved.
+  function backfillSyncQueue() {
+    var ids = collectBackfillIds(), q = syncQueue(), cloud = cloudLibrary();
+    var id, candidate, count = 0, pushed = [];
+    for (id in ids) if (ids.hasOwnProperty(id)) {
+      candidate = buildLibraryItem(id, ids[id], false);
+      if (syncFingerprint(candidate) !== syncFingerprint(cloud[id])) {
+        q[id] = candidate; count++; pushed.push(id);
+      }
+    }
+    if (count) {
+      U.set('syncQueue', q);
+      logSync('backfill', { count: count, ids: pushed.join(',') });
+      scheduleFlush();
+    }
+    return count;
+  }
   function syncLibrary(authKey, cb, err) {
     post(API_BASE + '/api/datastoreGet',
       { type: 'DatastoreGet', authKey: authKey, collection: 'libraryItem', ids: [], all: true },
       function (d) {
-        if (apiFailed(d)) { if (err) err(apiErrorText(d)); return; }
+        if (apiFailed(d)) {
+          var expired = clearStaleSession('datastoreGet', d);
+          logSync('get-error', { error: apiErrorText(d), expired: expired });
+          if (err) err(expired ? 'Session expired — sign in again' : apiErrorText(d));
+          return;
+        }
         // datastoreGet returns a bare array in result; some servers wrap it in {changes}.
         var r = d.result;
         var changes = (r && r.changes) ? r.changes : (r && r.length !== undefined ? r : []);
         var out = [], seen = {}, local = library();
-        var w = U.get('watched', {}), pg = U.get('progress', {});
+        var w = U.get('watched', {}), pg = U.get('progress', {}), cloud = cloudLibrary();
+        var q = syncQueue();
         for (var i = 0; i < changes.length; i++) {
           var it = changes[i];
           if (!it || !it._id) continue;
-          if (it.removed && !it.temp) continue;        // removed from library
+          cloud[it._id] = copyObj(it);            // keep full item for later pushes
+          if (q[it._id]) continue;                 // a local change is waiting to be pushed
+          if (it.removed && !it.temp) continue;    // removed from library
           var st = it.state || {};
           out.push({ id: it._id, type: it.type, name: it.name, poster: it.poster,
             background: it.background || '', logo: it.logo || '',
             runtime: it.runtime || '', releaseInfo: it.releaseInfo || it.year || '',
             imdbRating: it.imdbRating || '', genres: it.genres || [],
-            cast: it.cast || [], description: it.description || '',
+            cast: it.cast || [], description: it.description || '', cloud: copyObj(it),
             // Where the user left off, so Continue Watching resumes the right episode.
             videoId: st.video_id || '', season: st.season || 0, episode: st.episode || 0,
             lastWatched: st.lastWatched ? (Date.parse(st.lastWatched) || 0) : 0, temp: !!it.temp });
@@ -1019,6 +1473,7 @@ var API = (function () {
           // not the whole show -- storing it marked every episode as watched.
           if (it.type === 'series') { if (w[it._id] === true) delete w[it._id]; }
           else if (st.timesWatched > 0 || st.flaggedWatched > 0) w[it._id] = true;
+          if (it.type === 'series' && st.watched) importCloudWatched(it._id, it);
           // Continue Watching uses the current playback offset (timeOffset), not total timeWatched.
           // Stremio stores timeOffset/duration in milliseconds; the player
           // works in seconds (treating ms as s made resume never seek).
@@ -1033,7 +1488,11 @@ var API = (function () {
           }
         }
         for (var j = 0; j < local.length; j++) if (!seen[local[j].id]) out.push(local[j]);
-        U.set('library', out); U.set('watched', w); U.set('progress', pg);
+        U.set('cloudLibrary', cloud); U.set('library', out); U.set('watched', w); U.set('progress', pg);
+        logSync('get-ok', { count: changes.length, local: out.length,
+          pending: syncQueueKeys().length });
+        backfillSyncQueue();
+        flushSyncQueue();
         cb(out);
       }, err);
   }
@@ -1045,15 +1504,18 @@ var API = (function () {
   function addLibrary(item) {
     var l = library();
     if (!inLibrary(item.id)) { l.unshift(item); U.set('library', l); }
+    queueLibraryChange(item.id, item, false);
   }
   function removeLibrary(id) {
-    var l = library(), out = [];
+    var old = inLibrary(id), l = library(), out = [];
     for (var i = 0; i < l.length; i++) if (l[i].id !== id) out.push(l[i]);
     U.set('library', out);
+    if (old) queueLibraryChange(id, old, true);
   }
   function watched(id) { return U.get('watched', {}); }
   function markWatched(id, watchedFlag) {
     var w = watched(); w[id] = watchedFlag ? Date.now() : 0; U.set('watched', w);
+    queueLibraryChange(libraryIdFor(id), null, false);
   }
   // Per-stream "viewed" markers, keyed by infoHash (torrents) or url.
   function watchedStreams() { return U.get('watchedStreams', {}); }
@@ -1088,6 +1550,7 @@ var API = (function () {
     var prev = o[id] || {};
     o[id] = { pct: pct, dur: dur, pos: pos, at: Date.now(), videoId: videoId || prev.videoId || '' };
     U.set('progress', o);
+    queueLibraryChange(id, null, false);
   }
 
   return { extraInfo: extraInfo, extraCached: extraCached, extraEnabled: extraEnabled, clearExtraCache: clearExtraCache,
@@ -1101,7 +1564,10 @@ var API = (function () {
     streamUrl: streamUrl, streamServer: streamServer, streamKind: streamKind,
     infoHash: infoHash, fileIdx: fileIdx,
     isPlayable: isPlayable, parseStream: parseStream,
-    library: library, syncLibrary: syncLibrary, inLibrary: inLibrary, addLibrary: addLibrary, removeLibrary: removeLibrary,
+    library: library, syncLibrary: syncLibrary, flushSyncQueue: flushSyncQueue,
+    backfillSyncQueue: backfillSyncQueue,
+    syncStatus: function () { return { error: lastPushError, pending: syncQueueKeys().length }; },
+    inLibrary: inLibrary, addLibrary: addLibrary, removeLibrary: removeLibrary,
     watched: watched, markWatched: markWatched, watchedStreams: watchedStreams,
     streamWatched: streamWatched, markStreamWatched: markStreamWatched,
     progress: progress, setProgress: setProgress, finished: finished,

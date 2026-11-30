@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Stremio Native — episode button icon options</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; background:#0d0d11; color:#fff; font-family:Arial,Helvetica,sans-serif; }
+  .wrap { width:1180px; margin:28px auto 60px; }
+  h1 { font-size:24px; margin:0 0 6px; }
+  .sub { color:#8e8a9a; font-size:14px; line-height:1.6; margin:0 0 22px; }
+  .sub b { color:#b9a9ff; }
+  .picked { background:#18181d; border:1px solid #2a2733; border-radius:10px; padding:14px 18px;
+            margin-bottom:22px; font-size:15px; color:#c8c4d4; }
+  .picked code { color:#7B5BF5; font-size:16px; }
+  .grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:18px; }
+  .card { background:#17171c; border:1px solid #2a2733; border-radius:14px; padding:18px;
+          cursor:pointer; transition:border-color .15s, background .15s; }
+  .card:hover { border-color:#7B5BF5; background:#1c1a24; }
+  .card.selected { border-color:#7B5BF5; box-shadow:0 0 0 1px #7B5BF5 inset; }
+  .head { display:flex; align-items:center; justify-content:space-between; margin-bottom:16px; }
+  .num { font-size:20px; font-weight:700; color:#fff; }
+  .num span { color:#7B5BF5; }
+  .name { font-size:13px; color:#8e8a9a; font-family:monospace; }
+  .row { display:flex; align-items:center; gap:26px; }
+  .state { text-align:center; }
+  .state small { display:block; margin-top:8px; color:#8e8a9a; font-size:12px; }
+  .btn { width:52px; height:52px; border-radius:10px; background:rgba(255,255,255,.04);
+         display:flex; align-items:center; justify-content:center; }
+  /* Prev/next style: no background, only the icon turns indigo. */
+  .btn.focused { background:transparent; }
+  .btn i { width:32px; height:32px; display:block; background-repeat:no-repeat;
+           background-position:center; background-size:contain; }
+  .btn.focused i { opacity:1; }
+  .zoom { width:96px; height:96px; display:block; background-repeat:no-repeat;
+          background-position:center; background-size:contain; }
+  .desc { margin-top:14px; font-size:13px; color:#9d99a9; min-height:18px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Episode-list button — 10 icon options</h1>
+  <p class="sub">
+    All are real SVG assets in the app's 512×512 style, with matching
+    <b>white normal</b> and <b>purple focused</b> versions. Shown at the real
+    32&nbsp;px button size and zoomed. Click one to stage its <code>data-icon</code> name.
+  </p>
+
+  <div class="picked" id="picked">Selected: <b>none yet</b> — click a card, then tell me the number.</div>
+  <div class="grid" id="grid"></div>
+</div>
+
+<script>
+var icons = [
+  ['episodes_list',     'Linely playlist with bullets and a play badge'],
+  ['episodes_grid',     'Thumbnail grid with a play badge'],
+  ['episodes_filmstrip','Classic film strip with sprocket holes'],
+  ['episodes_stack',    'Stacked episode cards / seasons'],
+  ['episodes_numbered', 'Numbered rows, closest to the original list icon'],
+  ['episodes_clapper',  'Clapperboard with episode lines'],
+  ['episodes_timeline', 'Vertical season timeline with dots'],
+  ['episodes_binder',   'Season binder with ring holes'],
+  ['episodes_cards',    'Overlapping episode cards'],
+  ['episodes_menu',     'List rows beside a play screen']
+];
+
+function card(name, desc, i) {
+  var d = document.createElement('div');
+  d.className = 'card';
+  d.setAttribute('data-name', name);
+  d.innerHTML =
+    '<div class="head"><div class="num">' + (i + 1) + '.</div>' +
+    '<div class="name">' + name + '.svg</div></div>' +
+    '<div class="row">' +
+      '<div class="state"><div class="btn"><i style="background-image:url(\'../app-native/assets/icons/' + name + '.svg\')"></i></div><small>normal</small></div>' +
+      '<div class="state"><div class="btn focused"><i style="background-image:url(\'../app-native/assets/icons/' + name + '_purple.svg\')"></i></div><small>focused</small></div>' +
+      '<div class="zoom" style="background-image:url(\'../app-native/assets/icons/' + name + '.svg\')"></div>' +
+    '</div>' +
+    '<div class="desc">' + desc + '</div>';
+  d.onclick = function () {
+    var old = document.querySelector('.card.selected');
+    if (old) old.className = 'card';
+    d.className = 'card selected';
+    document.getElementById('picked').innerHTML =
+      'Selected #' + (i + 1) + ' — <code>data-icon="' + name + '"</code> ' +
+      '(files: <code>' + name + '.svg</code> + <code>' + name + '_purple.svg</code>)';
+  };
+  return d;
+}
+
+var grid = document.getElementById('grid');
+for (var i = 0; i < icons.length; i++) grid.appendChild(card(icons[i][0], icons[i][1], i));
+// Option 5 is the chosen icon; stage it on load.
+var chosen = grid.querySelector('[data-name="episodes_numbered"]');
+if (chosen) chosen.onclick();
+</script>
+</body>
+</html>
